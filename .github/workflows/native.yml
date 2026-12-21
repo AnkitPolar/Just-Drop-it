@@ -1,0 +1,46 @@
+name: Rust transfer engine
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/just-drop-it', main]
+    paths: ['engine/**', '.github/workflows/native.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Format and test Rust
+        run: |
+          cargo fmt --manifest-path engine/Cargo.toml
+          cargo test --manifest-path engine/Cargo.toml
+      - name: Build Windows library
+        if: runner.os == 'Windows'
+        run: cargo build --release --manifest-path engine/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: windows-engine
+          path: engine/target/release/justdrop.dll
+      - name: Build Android libraries
+        if: runner.os == 'Linux'
+        run: bash engine/android.sh
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: android-engine
+          path: android/app/src/main/jniLibs
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: rust-source
+          path: |
+            engine/Cargo.lock
+            engine/src/lib.rs

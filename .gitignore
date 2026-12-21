@@ -30,3 +30,7 @@ android/local.properties
 *.pfx
 *.apk
 *.idsig
+engine/target/
+android/app/src/main/jniLibs/
+justdrop.dll
+libjustdrop.so

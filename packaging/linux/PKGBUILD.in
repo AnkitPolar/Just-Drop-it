@@ -1,0 +1,17 @@
+pkgname=pc-drop
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Share files with nearby phones and computers over a local network'
+arch=('x86_64')
+url='https://github.com/AnkitPolar/PC-Drop'
+license=('MIT')
+depends=('glibc>=2.39' 'gcc-libs' 'libx11' 'libxext' 'libxft' 'libxrender'
+         'libxss' 'fontconfig' 'freetype2' 'zlib' 'xdg-utils')
+optdepends=('ttf-dejavu: desktop interface font')
+options=('!strip' '!debug')
+source=('root.tar')
+sha256sums=('@SHA256@')
+
+package() {
+    cp -a "$srcdir/root/." "$pkgdir/"
+}

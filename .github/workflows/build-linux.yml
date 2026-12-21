@@ -1,10 +1,10 @@
-name: Build Linux AppImage
+name: Build Linux packages
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to attach or create (e.g. v1.1.0)'
+        description: 'Optional release tag for the Linux files'
         required: false
         default: ''
   release:
@@ -14,70 +14,70 @@ permissions:
   contents: write
 
 jobs:
-  build-appimage:
+  build-linux:
     if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'PC_Drop-x86_64.AppImage')
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Install system Tkinter and packaging tools
+      - name: Install packaging and desktop test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk python3-venv curl file xvfb xauth
-
-      - name: Set up Python environment and install dependencies
-        run: |
+          sudo apt-get install -y python3-tk python3-venv curl file xvfb x11-utils
           python3 -m venv .venv
           .venv/bin/pip install --upgrade pip
           .venv/bin/pip install -r requirements.txt
 
-      - name: Build PC_Drop-x86_64.AppImage
+      - name: Run tests and build the AppImage
         run: |
-          sed -i 's/\r$//' build_linux_appimage.sh
-          chmod +x build_linux_appimage.sh
           source .venv/bin/activate
           python -m unittest discover -s tests -v
-          ./build_linux_appimage.sh
-
-      - name: Check the packaged desktop on a virtual display
-        run: |
+          bash build_linux_appimage.sh
           ./Output/PC_Drop-x86_64.AppImage --appimage-extract > /dev/null
           test -f squashfs-root/usr/bin/pc-drop/_internal/desktop_assets/desktop.png
-          export HOME="$(mktemp -d)"
-          xvfb-run -a bash -e <<'CHECK'
-          ./squashfs-root/AppRun &
-          app_pid=$!
-          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..30}; do
-            kill -0 "$app_pid"
-            if curl --silent --fail --max-time 2 http://127.0.0.1:8000/api/device > "$HOME/device.json"; then
-              python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["type"] == "pc"' "$HOME/device.json"
-              sleep 3
-              kill -0 "$app_pid"
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
-          CHECK
 
-      - name: Upload AppImage as workflow artifact
+      - name: Launch the AppImage on a virtual display
+        run: bash packaging/linux/smoke-test.sh ./squashfs-root/AppRun
+
+      - name: Build Debian and Arch Linux packages
+        run: |
+          docker pull archlinux:base-devel
+          bash packaging/linux/build-packages.sh
+
+      - name: Install and launch the Debian package on Ubuntu
+        run: |
+          dpkg-deb --info Output/*.deb
+          sudo apt-get install -y ./Output/*.deb
+          dpkg-query --show pc-drop
+          bash packaging/linux/smoke-test.sh /usr/bin/pc-drop
+
+      - name: Install and launch the Arch package in an Arch container
+        run: |
+          docker run --rm -v "$PWD/Output:/packages:ro" -v "$PWD/packaging/linux:/checks:ro" archlinux:base-devel bash -ec '
+            pacman -Qip /packages/*.pkg.tar.zst
+            pacman -Syu --noconfirm --needed xorg-server-xvfb xorg-xwininfo ttf-dejavu
+            pacman -U --noconfirm /packages/*.pkg.tar.zst
+            pacman -Q pc-drop
+            bash /checks/smoke-test.sh /usr/bin/pc-drop
+          '
+
+      - name: Upload tested Linux packages
         uses: actions/upload-artifact@v4
         with:
-          name: PC_Drop-Linux-AppImage
-          path: Output/PC_Drop-x86_64.AppImage
+          name: PC_Drop-Linux
+          compression-level: 0
+          path: |
+            Output/*.AppImage
+            Output/*.deb
+            Output/*.pkg.tar.zst
 
-      - name: Attach AppImage to GitHub Release
+      - name: Attach packages to a release
         if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" Output/PC_Drop-x86_64.AppImage
-          else
-            gh release create "$TAG" Output/PC_Drop-x86_64.AppImage \
-              --title "PC Drop $TAG" \
-              --generate-notes
-          fi
+          gh release upload "$TAG" Output/*.AppImage Output/*.deb Output/*.pkg.tar.zst

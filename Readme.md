@@ -31,7 +31,14 @@ A fast, zero-cloud local Wi-Fi and hotspot file transfer app for **Windows**, **
 
 For a portable copy, download **`PC_Drop_Portable.exe`** and run it directly.
 
-### Linux (Universal AppImage)
+### Linux (x86-64)
+Choose one Linux download from the [latest release](https://github.com/AnkitPolar/PC-Drop/releases/latest). The native packages install the **PC Drop** launcher and the `pc-drop` command. All three builds use glibc 2.39 or newer.
+
+* **Debian 13 or Ubuntu 24.04 and newer** — Run `sudo apt install ./pc-drop_1.3.0-1_amd64.deb`.
+* **Arch Linux** — Run `sudo pacman -U ./pc-drop-1.3.0-1-x86_64.pkg.tar.zst`.
+
+For a portable AppImage, follow these steps.
+
 1. Download **`PC_Drop-x86_64.AppImage`** from the **[Releases](https://github.com/AnkitPolar/PC-Drop/releases/latest)** page.
 2. Make it executable and run it:
    ```bash
@@ -90,8 +97,10 @@ git clone https://github.com/AnkitPolar/PC-Drop.git
 cd PC-Drop
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-./build_linux_appimage.sh
+bash build_linux_appimage.sh
 ```
+
+To build the Debian and Arch packages from that same AppImage directory, run `bash packaging/linux/build-packages.sh` on an x86-64 Linux machine with Docker, `dpkg-deb` and GNU tar. The Linux workflow installs and launches each package on a virtual display.
 
 ### Android APK
 GitHub Actions runs the Android tests and builds a debug artifact. To build locally with JDK 17 and the Android SDK, run

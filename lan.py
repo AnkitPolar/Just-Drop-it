@@ -1,4 +1,4 @@
-"""IPv4 PC Drop discovery. See LanDiscovery.kt for the Android peer."""
+"""IPv4 Just Drop it discovery. See LanDiscovery.kt for the Android peer."""
 
 import ipaddress
 import json
@@ -80,7 +80,7 @@ class Discovery:
             return [dict(info) for info, _ in self._peers.values()]
 
     def start(self):
-        threading.Thread(target=self._run, daemon=True, name="PC Drop discovery").start()
+        threading.Thread(target=self._run, daemon=True, name="Just Drop it discovery").start()
 
     def stop(self):
         self._stop.set()

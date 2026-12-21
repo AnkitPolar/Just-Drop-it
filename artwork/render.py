@@ -27,7 +27,6 @@ extra = {
     "settings": "M9 3L10 1.9H14L15 5L17 6.2L20 5.5L22 9L20 11V13L22 15L20 18.5L17 17.8L15 19L14 22H10L9 19L7 17.8L4 18.5L2 15L4 13V11L2 9L4 5.5L7 6.2L9 5Z M15.5 12A3.5 3.5 0 1 1 8.5 12A3.5 3.5 0 1 1 15.5 12Z",
     "globe": "M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12 M2 12H22 M12 2Q4 12 12 22Q20 12 12 2Z",
     "history": "M3 12A9 9 0 1 0 5.6 5.6L3 8 M3 3V8H8 M12 7V12L15 14",
-    "arrow": "M5 12H19 M13 6L19 12L13 18",
 }
 for xml in ANDROID.glob("ic_*.xml"):
     path = ElementTree.parse(xml).find("path")

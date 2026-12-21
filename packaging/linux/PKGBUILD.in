@@ -5,7 +5,7 @@ conflicts=('pc-drop')
 replaces=('pc-drop')
 pkgdesc='Share files with nearby phones and computers over a local network'
 arch=('x86_64')
-url='https://github.com/AnkitPolar/PC-Drop'
+url='https://github.com/AnkitPolar/Just-Drop-it'
 license=('MIT')
 depends=('glibc>=2.39' 'gcc-libs' 'libx11' 'libxext' 'libxft' 'libxrender'
          'libxss' 'fontconfig' 'freetype2' 'zlib' 'xdg-utils')

@@ -4,7 +4,7 @@
 
 Send files directly between Android phones, Windows PCs and Linux computers on a shared local network. A browser can join by QR code or address, including on iPhone and iPad.
 
-[Download the latest release](https://github.com/AnkitPolar/PC-Drop/releases/latest) · [License](LICENSE)
+[Download the latest release](https://github.com/AnkitPolar/Just-Drop-it/releases/latest) · [License](LICENSE)
 
 ## Choose a download
 

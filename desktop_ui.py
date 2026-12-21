@@ -1,4 +1,4 @@
-"""PC Drop desktop presentation. All widget access stays on the Tk thread."""
+"""Just Drop it desktop presentation. All widget access stays on the Tk thread."""
 from functools import lru_cache
 from pathlib import Path
 import platform

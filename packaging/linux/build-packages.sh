@@ -27,7 +27,7 @@ Replaces: pc-drop
 Maintainer: AnkitPolar <AnkitPolar@users.noreply.github.com>
 Section: net
 Priority: optional
-Homepage: https://github.com/AnkitPolar/PC-Drop
+Homepage: https://github.com/AnkitPolar/Just-Drop-it
 Installed-Size: $(du -sk "$work/deb/usr" | cut -f1)
 Depends: libc6 (>= 2.39), libstdc++6, libx11-6, libxext6, libxft2, libxrender1, libxss1, libfontconfig1, libfreetype6, zlib1g, xdg-utils
 Recommends: fonts-dejavu-core

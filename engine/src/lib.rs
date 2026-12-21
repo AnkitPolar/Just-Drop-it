@@ -176,14 +176,16 @@ impl Host for Desktop {
         } else {
             job.size.div_ceil(CHUNK).max(1)
         };
-        let ceiling = if job.serial {1} else {6};
+        let ceiling = if job.serial { 1 } else { 6 };
         let lanes = AtomicU64::new(ceiling.min(2));
         let worker = |lane: u64| -> Result<()> {
             let mut input =
                 BufReader::with_capacity(BUFFER, File::open(path).map_err(|_| Error::Source)?);
             loop {
                 while lane >= lanes.load(Relaxed) {
-                    if stopped.load(Relaxed) || next.load(Relaxed) >= parts {return Ok(())}
+                    if stopped.load(Relaxed) || next.load(Relaxed) >= parts {
+                        return Ok(());
+                    }
                     thread::sleep(Duration::from_millis(50));
                 }
                 let part = next.fetch_add(1, Relaxed);
@@ -212,14 +214,20 @@ impl Host for Desktop {
                     });
                     match res {
                         Ok(()) => {
-                            let _ = lanes.fetch_update(Relaxed,Relaxed,|n|Some(tune(n,ceiling,len,start.elapsed())));
+                            let _ = lanes.fetch_update(Relaxed, Relaxed, |n| {
+                                Some(tune(n, ceiling, len, start.elapsed()))
+                            });
                             break;
                         }
                         Err(Error::Network) if !job.stream && attempt < RETRIES => {
-                            lanes.store(1,Relaxed);
+                            lanes.store(1, Relaxed);
                             sent.fetch_sub(counted, Relaxed);
-                            if job.remote_cancelled() {return Err(Error::Cancelled);}
-                            retry_wait(attempt, || !stopped.load(Relaxed) && callback(i,sent.load(Relaxed),6)!=0)?;
+                            if job.remote_cancelled() {
+                                return Err(Error::Cancelled);
+                            }
+                            retry_wait(attempt, || {
+                                !stopped.load(Relaxed) && callback(i, sent.load(Relaxed), 6) != 0
+                            })?;
                         }
                         Err(e) => return Err(e),
                     }
@@ -230,7 +238,9 @@ impl Host for Desktop {
         thread::scope(|s| {
             let mut handles = vec![];
             for lane in 0..parts.min(ceiling) {
-                let worker=&worker; let stopped=&stopped; let error=&error;
+                let worker = &worker;
+                let stopped = &stopped;
+                let error = &error;
                 handles.push(s.spawn(move || {
                     if let Err(e) = worker(lane) {
                         if !stopped.swap(true, Relaxed) {
@@ -248,58 +258,96 @@ impl Host for Desktop {
     }
 }
 
-const RETRIES:u32=10;
-fn retry_wait(attempt:u32, mut active:impl FnMut()->bool)->Result<()>{
-    for _ in 0..(3<<attempt.min(4)) {
-        if !active(){return Err(Error::Cancelled)}
+const RETRIES: u32 = 10;
+fn retry_wait(attempt: u32, mut active: impl FnMut() -> bool) -> Result<()> {
+    for _ in 0..(3 << attempt.min(4)) {
+        if !active() {
+            return Err(Error::Cancelled);
+        }
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }
 
-fn tune(n:u64, ceiling:u64, bytes:u64,elapsed:Duration)->u64 {
-    let rate=bytes as f64 / elapsed.as_secs_f64().max(0.001) / 1048576.0;
-    if rate<2.0 {(n/2).max(1)} else if rate>8.0 {(n+1).min(ceiling)} else {n}
+fn tune(n: u64, ceiling: u64, bytes: u64, elapsed: Duration) -> u64 {
+    let rate = bytes as f64 / elapsed.as_secs_f64().max(0.001) / 1048576.0;
+    if rate < 2.0 {
+        (n / 2).max(1)
+    } else if rate > 8.0 {
+        (n + 1).min(ceiling)
+    } else {
+        n
+    }
 }
 
-fn identity()->Option<String>{
-    let rcgen::CertifiedKey{cert,key_pair}=rcgen::generate_simple_self_signed(vec!["justdrop.local".to_string()]).ok()?;
-    Some(format!("{}:{}",hex::encode(cert.der()),hex::encode(key_pair.serialize_der())))
+fn identity() -> Option<String> {
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["justdrop.local".to_string()]).ok()?;
+    Some(format!(
+        "{}:{}",
+        hex::encode(cert.der()),
+        hex::encode(key_pair.serialize_der())
+    ))
 }
 
 // The secret stays inside this process and is never part of the discovery response.
 #[no_mangle]
-pub unsafe extern "C" fn jd_identity(out:*mut u8,capacity:usize)->usize{
-    let Some(text)=identity() else{return 0};
-    if out.is_null()||text.len()>=capacity{return 0}
-    std::ptr::copy_nonoverlapping(text.as_ptr(),out,text.len());
+pub unsafe extern "C" fn jd_identity(out: *mut u8, capacity: usize) -> usize {
+    let Some(text) = identity() else { return 0 };
+    if out.is_null() || text.len() >= capacity {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
     text.len()
 }
 #[no_mangle]
 pub extern "system" fn Java_com_ankitpolar_pcdrop_SecureIdentity_generate<'a>(
-    env:JNIEnv<'a>,_obj:JObject<'a>
-)->JString<'a>{
-    env.new_string(identity().unwrap_or_default()).unwrap_or_else(|_|JString::default())
+    env: JNIEnv<'a>,
+    _obj: JObject<'a>,
+) -> JString<'a> {
+    env.new_string(identity().unwrap_or_default())
+        .unwrap_or_else(|_| JString::default())
 }
 
-fn pair(ip:Ipv4Addr,port:u64,host:&mut impl Host)->Result<(ureq::Agent,String)>{
-    use sha2::{Digest,Sha256};
-    let discovery=ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(5)).build();
-    let info=json_reply(discovery.get(&format!("http://{ip}:{port}/pair")).call()).map_err(|_|Error::Pairing)?;
-    let tls_port=info["port"].as_u64().filter(|p|(1..=65535).contains(p)).ok_or(Error::Pairing)? as u16;
-    let der=hex::decode(info["certificate"].as_str().filter(|s|s.len()<8192).ok_or(Error::Pairing)?).map_err(|_|Error::Pairing)?;
-    let hash=Sha256::digest(&der);
-    let code=hash[..6].iter().fold(0u64,|a,&b|(a<<8)|b as u64);
-    let mut roots=rustls::RootCertStore::empty();
-    roots.add(der.into()).map_err(|_|Error::Pairing)?;
-    if !host.event(-1,code,5){return Err(Error::Pairing)}
-    let config=rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let addr=std::net::SocketAddr::new(ip.into(),tls_port);
-    let agent=ureq::AgentBuilder::new().redirects(0)
-        .resolver(move |_:&str|Ok(vec![addr])).tls_config(std::sync::Arc::new(config))
-        .timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(90))
-        .timeout_write(Duration::from_secs(30)).build();
-    Ok((agent,format!("https://justdrop.local:{tls_port}")))
+fn pair(ip: Ipv4Addr, port: u64, host: &mut impl Host) -> Result<(ureq::Agent, String)> {
+    use sha2::{Digest, Sha256};
+    let discovery = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(5))
+        .build();
+    let info = json_reply(discovery.get(&format!("http://{ip}:{port}/pair")).call())
+        .map_err(|_| Error::Pairing)?;
+    let tls_port = info["port"]
+        .as_u64()
+        .filter(|p| (1..=65535).contains(p))
+        .ok_or(Error::Pairing)? as u16;
+    let der = hex::decode(
+        info["certificate"]
+            .as_str()
+            .filter(|s| s.len() < 8192)
+            .ok_or(Error::Pairing)?,
+    )
+    .map_err(|_| Error::Pairing)?;
+    let hash = Sha256::digest(&der);
+    let code = hash[..6].iter().fold(0u64, |a, &b| (a << 8) | b as u64);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.into()).map_err(|_| Error::Pairing)?;
+    if !host.event(-1, code, 5) {
+        return Err(Error::Pairing);
+    }
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let addr = std::net::SocketAddr::new(ip.into(), tls_port);
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(move |_: &str| Ok(vec![addr]))
+        .tls_config(std::sync::Arc::new(config))
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(90))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    Ok((agent, format!("https://justdrop.local:{tls_port}")))
 }
 
 fn run(data: &str, host: &mut impl Host) -> Result<()> {
@@ -324,7 +372,7 @@ fn run(data: &str, host: &mut impl Host) -> Result<()> {
         total = total.checked_add(size).ok_or(Error::Source)?;
         manifest.push(json!({"size":size,"name":name}));
     }
-    let (agent,base)=pair(ip,port,host)?;
+    let (agent, base) = pair(ip, port, host)?;
     let payload = json!({"files":manifest,"device":settings["device"],"total_bytes":total});
     let offer = json_reply(
         agent
@@ -344,7 +392,7 @@ fn run(data: &str, host: &mut impl Host) -> Result<()> {
         name: manifest[idx]["name"].as_str().unwrap(),
         size: manifest[idx]["size"].as_u64().unwrap(),
         stream,
-        serial: offer["mode"]=="serial",
+        serial: offer["mode"] == "serial",
     };
     let mut transfer = || -> Result<()> {
         while status == "pending" {
@@ -492,29 +540,39 @@ impl Host for Android<'_> {
     fn send(&mut self, i: i32, _: &Value, job: &Job) -> Result<()> {
         let mut reader = BufReader::with_capacity(BUFFER, Provider(self, i));
         let mut offset = 0;
-        if job.stream { return Err(Error::Protocol); }
+        if job.stream {
+            return Err(Error::Protocol);
+        }
         // Android content providers may be pipes. Keep just the unacknowledged chunk.
-        let mut window=4*1024*1024;
-        let mut buf=Vec::new();
+        let mut window = 4 * 1024 * 1024;
+        let mut buf = Vec::new();
         loop {
-            let length = (if job.serial {window} else {CHUNK}).min(job.size - offset);
-            buf.resize(length as usize,0);
-            reader.read_exact(&mut buf).map_err(|_|Error::Source)?;
+            let length = (if job.serial { window } else { CHUNK }).min(job.size - offset);
+            buf.resize(length as usize, 0);
+            reader.read_exact(&mut buf).map_err(|_| Error::Source)?;
             for attempt in 0..=RETRIES {
-                if !self.notify(i,offset,ACTIVE){return Err(Error::Cancelled)}
-                let start=Instant::now();
-                let mut sent=offset;
-                let res=job.upload(&mut &buf[..],offset,length,&mut |n| {
-                    sent+=n;self.notify(i,sent,ACTIVE)
+                if !self.notify(i, offset, ACTIVE) {
+                    return Err(Error::Cancelled);
+                }
+                let start = Instant::now();
+                let mut sent = offset;
+                let res = job.upload(&mut &buf[..], offset, length, &mut |n| {
+                    sent += n;
+                    self.notify(i, sent, ACTIVE)
                 });
-                match res{
-                    Ok(())=>{window=tune(window>>20,16,length,start.elapsed())<<20;break;}
-                    Err(Error::Network) if attempt<RETRIES=>{
-                        window=1<<20;
-                        if job.remote_cancelled(){return Err(Error::Cancelled)}
-                        retry_wait(attempt,||self.notify(i,offset,6))?;
+                match res {
+                    Ok(()) => {
+                        window = tune(window >> 20, 16, length, start.elapsed()) << 20;
+                        break;
                     }
-                    Err(e)=>return Err(e),
+                    Err(Error::Network) if attempt < RETRIES => {
+                        window = 1 << 20;
+                        if job.remote_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        retry_wait(attempt, || self.notify(i, offset, 6))?;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             offset += length;
@@ -553,12 +611,12 @@ mod tests {
     use super::*;
     #[test]
     fn adaptive_lanes_stay_bounded() {
-        let sec=Duration::from_secs(1);
-        assert_eq!(tune(2,6,CHUNK,sec),3);
-        assert_eq!(tune(6,6,CHUNK,sec),6);
-        assert_eq!(tune(6,6,1024,sec),3);
-        assert_eq!(tune(1,1,1024,sec),1);
-        assert_eq!(retry_wait(0,||false),Err(Error::Cancelled));
+        let sec = Duration::from_secs(1);
+        assert_eq!(tune(2, 6, CHUNK, sec), 3);
+        assert_eq!(tune(6, 6, CHUNK, sec), 6);
+        assert_eq!(tune(6, 6, 1024, sec), 3);
+        assert_eq!(tune(1, 1, 1024, sec), 1);
+        assert_eq!(retry_wait(0, || false), Err(Error::Cancelled));
     }
     #[test]
     fn interrupted_and_cancelled_payloads_do_not_report_success() {

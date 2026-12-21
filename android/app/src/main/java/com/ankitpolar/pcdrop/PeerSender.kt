@@ -19,22 +19,22 @@ internal fun copyExactly(input: InputStream, output: OutputStream, size: Long, p
     }
 }
 
-internal class PeerSender(private val peer: Peer, private val log: (TransferUpdate) -> Unit) {
+internal class PeerSender(private val peer: Peer, private val pair: (String) -> Boolean, private val log: (TransferUpdate) -> Unit) {
     fun send(device: String, files: List<SharedFile>) {
         require(files.isNotEmpty())
         require(files.none { it.size < 0 }) { "Unknown file size. Use Browse to send from your browser." }
         require(files.distinctBy { it.name }.size == files.size) { "Send files with the same name separately." }
-        RustSender(peer, files, log).send(device)
+        RustSender(peer, files, pair, log).send(device)
     }
 }
 
 /** JNI reads from Android's document provider on the existing background worker. */
 internal class RustSender(
-    private val peer: Peer, private val files: List<SharedFile>, log: (TransferUpdate) -> Unit
+    private val peer: Peer, private val files: List<SharedFile>, private val pair: (String) -> Boolean, log: (TransferUpdate) -> Unit
 ) {
     companion object { init { System.loadLibrary("justdrop") } }
     private external fun sendNative(request: String): Int
-    private val transfers = files.map { Transfer(it.name, it.size, log) }
+    private val transfers = files.map { Transfer(it.name, it.size, log, canPause = true) }
     private var current = -1
     private var input: InputStream? = null
     private var lastBytes = 0L
@@ -51,6 +51,7 @@ internal class RustSender(
                 2 -> "Declined by ${peer.name}"
                 3 -> "Cancelled"
                 6 -> "Approval timed out"
+                7 -> "Pairing failed. Check the code and update both devices."
                 else -> "Could not send to ${peer.name}"
             }
             transfers.forEach { it.finish(reason, failed = true) }
@@ -67,12 +68,20 @@ internal class RustSender(
 
     fun event(index: Int, count: Long, state: Int): Boolean {
         if (Thread.currentThread().isInterrupted) return false
+        if (state == 5) return runCatching {
+            pair("%012X".format(count).chunked(4).joinToString(" "))
+        }.getOrDefault(false)
         if (index < 0) return transfers.any { !it.cancelled }
         val item = transfers[index]
+        if ((state == 0 || state == 6) && !item.awaitResume()) return false
+        if (state == 6) {
+            item.start("Reconnecting…")
+            return !item.cancelled
+        }
+        if (state == 0) item.start("Sending to ${peer.name}")
         if (current != index && state == 0) {
             current = index
             lastBytes = 0
-            item.start("Sending to ${peer.name}")
         }
         when (state) {
             0 -> if (count > lastBytes) {

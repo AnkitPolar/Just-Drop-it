@@ -154,12 +154,14 @@ class Banner(ctk.CTkFrame):
         self.photo = ImageTk.PhotoImage(bitmap, master=self.art)
         self.art.configure(image=self.photo)
 
+    code = ""
+
     def network(self, ip, port, available):
         color = GREEN if ip and available else "#ffcd8b"
         self.dot.configure(fg_color=color)
         self.status.configure(text=("Discoverable" if available else "Link only") if ip else "Offline",
                               text_color=color)
-        self.address.configure(text=f"{ip}:{port}" if ip else "Join Wi-Fi or start a hotspot")
+        self.address.configure(text=f"{ip}:{port}    ·    Pair {self.code}" if ip else "Join Wi-Fi or start a hotspot")
         for btn in (self.qr, self.copy):
             btn.configure(state="normal" if ip else "disabled")
 
@@ -206,7 +208,7 @@ def qr_dialog(root, url, branding, count=None):
 
     copy_button = button(win, "Copy link", copy, "copy", "primary", 170, 42, 14)
     copy_button.pack()
-    label(win, "Only use this link on a trusted network.", 12, MUTED).pack(pady=(13, 0))
+    label(win, "Unencrypted link · Only use on a trusted network.", 12, MUTED).pack(pady=(13, 0))
     return win
 
 
@@ -243,6 +245,7 @@ class Transfers:
         self.icon = tile(box, "swap", MUTED, SOFT)
         self.icon.pack(side="left", padx=(18, 14), pady=17)
         self.details = button(box, "Details", self.show, "history", "soft", 100, 34)
+        self.pause = button(box, "Pause", lambda: self.toggle(self.current), None, "soft", 78, 34)
         self.stop = button(box, "Cancel", self.cancel_main, None, "danger", 96, 34)
         self.summary = frame(box)
         self.summary.pack(side="left", expand=True, fill="x", padx=(0, 16))
@@ -261,6 +264,7 @@ class Transfers:
     def start(self, key, title, files, cancel, cancel_one):
         with self.lock:
             self.items[key] = dict(title=transfer_title(title), files=files, cancel=cancel, cancel_one=cancel_one,
+                                   pause=getattr(cancel, "paused", None),
                                    total=self.format_size(sum(f["size"] for f in files)),
                                    receiving=title.startswith(("Receiving", "Downloading")),
                                    state="active", percent=0, updates={})
@@ -278,6 +282,13 @@ class Transfers:
             if state != "active":
                 item.update(cancel=None, cancel_one=None)
             self.changed.add(key)
+
+    def toggle(self, key):
+        with self.lock:
+            flag = self.items.get(key, {}).get("pause")
+            if flag is not None:
+                flag.clear() if flag.is_set() else flag.set()
+                self.changed.add(key)
 
     def cancel_main(self):
         with self.lock:
@@ -319,7 +330,14 @@ class Transfers:
         state = entry["state"]
         name = files[0]["name"] if len(files) == 1 else f"{len(files)} files"
         self.name.configure(text=self.shorten(name, 50) + "   ·   " + entry["total"])
-        self.note.configure(text=self.shorten(entry["title"], 76))
+        flag = entry["pause"] if state == "active" else None
+        if flag is not None:
+            self.pause.configure(text="Resume" if flag.is_set() else "Pause")
+            if not self.pause.winfo_manager():
+                self.pause.pack(side="right", before=self.summary, padx=(0, 8))
+        else:
+            self.pause.pack_forget()
+        self.note.configure(text="Paused" if flag and flag.is_set() else self.shorten(entry["title"], 58))
         icon = "down" if entry["receiving"] else "up"
         color, fill = BLUE, "#282d52"
         if state == "active":
@@ -399,9 +417,12 @@ class Transfers:
                 header.pack(fill="x", padx=14, pady=(12, 6))
                 stop = button(header, "Cancel all", item["cancel"], None, "danger", 88, 30)
                 stop.pack(side="right")
-                summary = label(header, "", 14, BLUE, True, wraplength=430, justify="left")
+                pause = button(header, "Pause", lambda k=key: self.toggle(k), None, "soft", 78, 30)
+                if item["pause"]:
+                    pause.pack(side="right", padx=6)
+                summary = label(header, "", 14, BLUE, True, wraplength=340, justify="left")
                 summary.pack(side="left")
-                self.batches[key] = summary, stop
+                self.batches[key] = summary, stop, pause
                 if len(item["files"]) > 12:
                     nav = frame(box)
                     nav.pack(fill="x", padx=14, pady=(0, 10))
@@ -430,11 +451,14 @@ class Transfers:
                     bar.set(0)
                     bar.pack(fill="x")
                     self.rows[key, fid] = note, bar, cancel
-            summary, stop = self.batches[key]
-            summary.configure(text=item["title"])
+            summary, stop, pause = self.batches[key]
+            paused = item["pause"] and item["pause"].is_set() and item["state"] == "active"
+            pause.configure(text="Resume" if paused else "Pause")
+            summary.configure(text="Paused" if paused else item["title"])
             finished = item["state"] != "active"
             if finished:
                 stop.pack_forget()
+                pause.pack_forget()
             for f in visible:
                 fid = str(f["key"])
                 pct, text = item["updates"].get(fid, (0, f.get("status", "Queued")))

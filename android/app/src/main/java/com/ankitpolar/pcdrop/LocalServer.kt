@@ -14,10 +14,40 @@ internal class LocalServer(
     private val save: (IncomingFile, InputStream) -> Unit,
     private val approve: (String, List<IncomingFile>, (Boolean) -> Unit) -> Unit,
     private val onLog: (TransferUpdate) -> Unit,
-    host: String? = null,
+    private val host: String? = null,
     private val icon: (() -> InputStream)? = null
 ) : NanoHTTPD(host, self.port) {
     private val transfers = IncomingTransfers()
+    private var tls: LocalServer? = null
+    private var chunks: ChunkReceiver? = null
+    private var certificate = ""
+    var secureApproval = approve
+    var code = ""
+        private set
+
+    fun startPaired(folder: java.io.File) {
+        val identity = SecureIdentity()
+        val port = if (self.port == 0) 0 else self.port + 20
+        val secure = LocalServer(self.copy(port = port), save, secureApproval, onLog, host)
+        secure.makeSecure(identity.sockets, arrayOf("TLSv1.2"))
+        secure.chunks = ChunkReceiver(folder, secure.transfers, save, onLog)
+        tls = secure
+        certificate = identity.certificate
+        code = identity.code
+        try {
+            secure.start(90_000, true)
+            start(60_000, true)
+        } catch (e: Exception) {
+            stop()
+            throw e
+        }
+    }
+
+    override fun stop() {
+        tls?.stop()
+        chunks?.close()
+        super.stop()
+    }
     @Volatile var sharedFiles = emptyList<SharedFile>()
     @Volatile var peers = emptyList<Peer>()
 
@@ -39,6 +69,9 @@ internal class LocalServer(
 
                 uri == "/icon.png" && icon != null ->
                     newChunkedResponse(Response.Status.OK, "image/png", icon.invoke())
+
+                uri == "/pair" && tls != null ->
+                    json(JSONObject().put("certificate", certificate).put("port", tls!!.listeningPort))
 
                 uri == "/api/device" -> json(self.json())
 
@@ -76,12 +109,13 @@ internal class LocalServer(
                         if (accepted) files.filter { it.skip }.forEach { transfers.cancel(id, ip, it.name) }
                         transfers.decide(id, accepted)
                     }
-                    json(JSONObject().put("mode", "stream").put("session_id", id).put("status", "pending"))
+                    json(JSONObject().put("mode", if (chunks != null) "serial" else "stream").put("session_id", id).put("status", "pending"))
                 }
 
                 uri == "/approval_status" -> json(JSONObject().put("status", transfers.status(sid, ip)))
 
                 (uri == "/cancel_session" || uri == "/cancel_file") && post -> {
+                    chunks?.cancel(sid, ip, if (uri == "/cancel_file") name else null)
                     transfers.cancel(sid, ip, if (uri == "/cancel_file") name else null)
                     json(JSONObject().put("ok", true))
                 }
@@ -89,7 +123,22 @@ internal class LocalServer(
                 uri == "/status" && transfers.cancelled(sid, ip, name.orEmpty()) ->
                     newFixedLengthResponse(Response.Status.GONE, MIME_PLAINTEXT, "FILE_CANCELLED")
 
-                uri == "/upload" && post -> {
+                (uri == "/upload_chunk" || uri == "/finalize") && post && chunks != null -> {
+                    val file = IncomingFile(requireNotNull(name), session.parameters.getValue("total").first().toLong())
+                    if (transfers.cancelled(sid, ip, file.name)) {
+                        return newFixedLengthResponse(Response.Status.GONE, MIME_PLAINTEXT, "FILE_CANCELLED")
+                            .apply { closeConnection(true) }
+                    }
+                    if (uri == "/upload_chunk") {
+                        val offset = session.parameters.getValue("offset").first().toLong()
+                        chunks!!.write(sid, ip, file, offset, length, session.inputStream)
+                    } else {
+                        chunks!!.finish(sid, ip, file)
+                    }
+                    newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
+                }
+
+                uri == "/upload" && post && chunks == null -> {
                     val file = IncomingFile(name.orEmpty(), length)
                     if (transfers.cancelled(sid, ip, file.name)) {
                         return newFixedLengthResponse(Response.Status.GONE, MIME_PLAINTEXT, "FILE_CANCELLED")

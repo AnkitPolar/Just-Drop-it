@@ -1,5 +1,5 @@
 #define MyAppName "Just Drop it"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "Just Drop it"
 #define MyAppExeName "Just Drop it.exe"
 #ifndef BinaryDir
@@ -46,7 +46,7 @@ Name: "{autoprograms}\{#MyAppName}\Uninstall {#MyAppName}"; Filename: "{uninstal
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Just Drop it HTTP"" dir=in action=allow protocol=TCP localport=8000-8019 program=""{app}\{#MyAppExeName}"" remoteip=localsubnet"; Flags: runhidden; Tasks: firewall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Just Drop it HTTP"" dir=in action=allow protocol=TCP localport=8000-8039 program=""{app}\{#MyAppExeName}"" remoteip=localsubnet"; Flags: runhidden; Tasks: firewall
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Just Drop it Discovery"" dir=in action=allow protocol=UDP localport=53318 program=""{app}\{#MyAppExeName}"" remoteip=localsubnet"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 

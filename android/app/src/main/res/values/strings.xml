@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="pairing_code">Pair %1$s</string>
     <string name="progress_percent">%1$d%%</string>
     <plurals name="sharing_files">
         <item quantity="one">%1$d file shared via browser  ·  Manage</item>

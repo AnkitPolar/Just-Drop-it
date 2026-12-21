@@ -35,6 +35,37 @@ class MainActivity : AppCompatActivity() {
     private var multicast: WifiManager.MulticastLock? = null
     private var sendAfterPicking: Peer? = null
     private var sending = false
+    private val active = mutableSetOf<String>()
+    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val stopIdle = Runnable { if (active.isEmpty() && !sending) TransferService.end() }
+
+    private fun foreground() {
+        home.removeCallbacks(stopIdle)
+        try {
+            TransferService.begin(this)
+        } catch (_: IllegalStateException) {
+            notice("Keep the app open for this transfer.")
+        }
+    }
+
+    private fun compareCode(name: String, code: String): Boolean {
+        val ready = java.util.concurrent.CountDownLatch(1)
+        var accepted = false
+        runOnUiThread {
+            if (isDestroyed || isFinishing) {
+                ready.countDown()
+                return@runOnUiThread
+            }
+            val prompt = MaterialAlertDialogBuilder(this)
+                .setTitle("Pair for encrypted transfer")
+                .setMessage("Does $name show this pairing code?\n\n$code\n\nContinue only if the codes match.")
+                .setPositiveButton("Codes match") { _, _ -> accepted = true }
+                .setNegativeButton("Cancel", null).show()
+            prompt.setOnDismissListener { ready.countDown() }
+            home.postDelayed({ if (prompt.isShowing) prompt.dismiss() }, 120_000)
+        }
+        return ready.await(120, java.util.concurrent.TimeUnit.SECONDS) && accepted
+    }
     private var link = ""
     private lateinit var home: HomeView
     private var panel: BrowserPanel? = null
@@ -50,13 +81,14 @@ class MainActivity : AppCompatActivity() {
             return@registerForActivityResult
         }
         sending = true
+        foreground()
         worker.execute {
             try {
-                PeerSender(target, ::report).send(deviceName, uris.mapIndexed(storage::sharedFile))
+                PeerSender(target, { compareCode(target.name, it) }, ::report).send(deviceName, uris.mapIndexed(storage::sharedFile))
             } catch (e: Exception) {
                 notice(e.message ?: "Could not open the selected files.")
             } finally {
-                runOnUiThread { sending = false }
+                runOnUiThread { sending = false; home.postDelayed(stopIdle, 1500) }
             }
         }
     }
@@ -82,7 +114,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun report(event: TransferUpdate) = runOnUiThread {
-        if (!isDestroyed) home.update(event)
+        if (isDestroyed) return@runOnUiThread
+        home.update(event)
+        if (event.running) {
+            home.removeCallbacks(stopIdle)
+            active.add(event.id)
+            TransferService.update(event)
+        } else {
+            active.remove(event.id)
+            if (active.isEmpty()) home.postDelayed(stopIdle, 3000)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,14 +134,25 @@ class MainActivity : AppCompatActivity() {
         home = HomeView(this, deviceName, ::help, ::browser, ::downloads, ::send, ::browse)
         setContentView(home)
         if (!canWrite()) writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val inbox = java.io.File(cacheDir, "incoming").apply { mkdirs() }
+        inbox.listFiles()?.filter { it.name.startsWith("jdi-") && it.extension == "part" }?.forEach { it.delete() }
         for (port in 8000..8019) {
-            val candidate = LocalServer(Peer.local(deviceName, port), storage::save, ::approve, ::report, icon = { assets.open("brand.png") })
+            val candidate = LocalServer(Peer.local(deviceName, port), storage::save, { ip, files, decide -> approve(ip, files, false, decide) }, ::report, icon = { assets.open("brand.png") })
             try {
-                candidate.start(60_000, true)
+                candidate.secureApproval = { ip, files, decide -> approve(ip, files, true, decide) }
+                candidate.startPaired(inbox)
+                home.pairing.text = getString(R.string.pairing_code, candidate.code)
                 server = candidate
                 break
             } catch (_: IOException) {
                 candidate.stop()
+            } catch (_: java.security.GeneralSecurityException) {
+                candidate.stop()
+                notice("Cannot start the encrypted receiver on this device.")
+                break
             }
         }
         if (server == null) home.network("", emptyList(), false, serverReady = false)
@@ -110,7 +162,7 @@ class MainActivity : AppCompatActivity() {
         MaterialAlertDialogBuilder(this)
             .setTitle("How to share files")
             .setMessage("Connect both devices to the same Wi-Fi or hotspot. Keep Just Drop it open on both.\n\n" +
-                "Send files\nChoose a nearby device, pick files and accept on the other screen.\n\n" +
+                "Send files\nChoose a device, pick files, compare pairing codes and accept on the other screen. You can switch apps while sending.\n\n" +
                 "Browse\nOpen the other device’s sharing page in your browser.\n\n" +
                 "QR & link\nUse this for a device without the app. Files you choose there are available to anyone on this network until you stop sharing.")
             .setPositiveButton("Got it", null).show()
@@ -169,7 +221,7 @@ class MainActivity : AppCompatActivity() {
     private fun canWrite() = Build.VERSION.SDK_INT >= 29 ||
         checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    private fun approve(ip: String, files: List<IncomingFile>, decide: (Boolean) -> Unit) = runOnUiThread {
+    private fun approve(ip: String, files: List<IncomingFile>, secure: Boolean, decide: (Boolean) -> Unit) = runOnUiThread {
         if (isFinishing || isDestroyed || !canWrite()) {
             decide(false)
             notice("Allow storage access to receive files.")
@@ -178,11 +230,19 @@ class MainActivity : AppCompatActivity() {
         val size = Formatter.formatFileSize(this, files.sumOf { it.size })
         val title = if (files.size == 1) "Receive a file?" else "Receive ${files.size} files?"
         val sender = server?.peers?.find { it.ip == ip }?.let { "${it.name} ($ip)" } ?: ip
+        val mode = if (secure) "Encrypted" else "Unencrypted"
         val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("$title\n$sender · $size")
+            .setTitle("$title\n$mode · $size\n$sender")
             .setMultiChoiceItems(files.map { it.name.take(120) }.toTypedArray(),
                 BooleanArray(files.size) { true }) { _, index, checked -> files[index].skip = !checked }
-            .setPositiveButton("Accept") { _, _ -> decide(files.any { !it.skip }) }
+            .setPositiveButton("Accept") { _, _ ->
+                val accepted = files.any { !it.skip }
+                if (accepted) {
+                    foreground()
+                    home.postDelayed(stopIdle, 120_000)
+                }
+                decide(accepted)
+            }
             .setNegativeButton("Decline") { _, _ -> decide(false) }
             .setOnCancelListener { decide(false) }.show()
         val timeout = Runnable { if (dialog.isShowing) dialog.cancel() }
@@ -221,6 +281,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        home.removeCallbacks(stopIdle)
+        TransferService.end()
         worker.shutdownNow()
         server?.stop()
         super.onDestroy()

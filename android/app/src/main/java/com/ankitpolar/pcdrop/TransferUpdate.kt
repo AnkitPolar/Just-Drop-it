@@ -12,7 +12,9 @@ internal data class TransferUpdate(
     val percent: Int? = null,
     val failed: Boolean = false,
     val receiving: Boolean = false,
-    val cancel: (() -> Unit)? = null
+    val cancel: (() -> Unit)? = null,
+    val pause: (() -> Unit)? = null,
+    val paused: Boolean = false
 )
 
 /** One entry per transfer. Count only the body, excluding HTTP headers. */
@@ -21,6 +23,7 @@ internal class Transfer(
     private val total: Long,
     private val notify: (TransferUpdate) -> Unit,
     private val receiving: Boolean = false,
+    private val canPause: Boolean = false,
     private val onCancel: () -> Unit = {}
 ) {
     private val id = UUID.randomUUID().toString()
@@ -31,7 +34,30 @@ internal class Transfer(
 
     @Volatile var cancelled = false
         private set
+    @Volatile private var paused = false
     private var finished = false
+    private fun emit() {
+        notify(TransferUpdate(id, title, if (paused) "Paused" else message, running = true,
+            percent = last.takeIf { it >= 0 }, receiving = receiving, cancel = cancelAction,
+            pause = if (canPause) ::toggle else null, paused = paused))
+    }
+
+    @Synchronized private fun toggle() {
+        if (finished) return
+        paused = !paused
+        emit()
+    }
+
+    fun awaitResume(): Boolean {
+        while (paused && !cancelled) {
+            try { Thread.sleep(80) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return !cancelled
+    }
+
     private val cancelAction: () -> Unit = {
         synchronized(this) {
             if (!finished) {
@@ -44,8 +70,9 @@ internal class Transfer(
 
     @Synchronized fun start(detail: String) {
         if (finished) return
+        if (detail == message) return
         message = detail
-        notify(TransferUpdate(id, title, detail, running = true, receiving = receiving, cancel = cancelAction))
+        emit()
     }
 
     @Synchronized fun progress(n: Int) {
@@ -56,7 +83,7 @@ internal class Transfer(
         val percent = (100.0 * bytes / total).toInt().coerceIn(0, 99)
         if (percent != last) {
             last = percent
-            notify(TransferUpdate(id, title, message, running = true, percent = percent, receiving = receiving, cancel = cancelAction))
+            emit()
         }
     }
 

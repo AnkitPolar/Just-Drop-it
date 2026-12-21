@@ -69,7 +69,7 @@ internal class BrowserPanel(
         address.text = url
         address.contentDescription = "Copy browser link $url"
         hint.text = if (url.isEmpty()) "Connect to Wi-Fi or start a hotspot to get a link."
-            else "Scan this code or open the link on another device on the same Wi-Fi."
+            else "Unencrypted browser link. Share only on a trusted network."
         if (url.isNotEmpty()) {
             val size = 512
             val bits = QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, size, size)

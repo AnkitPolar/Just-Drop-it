@@ -1,6 +1,11 @@
 import concurrent.futures
 import ctypes
 import ctypes.wintypes
+import hashlib
+import ssl
+import tempfile
+import base64
+from pathlib import Path
 import http.client
 import io
 import ipaddress
@@ -53,6 +58,8 @@ CHUNK_SIZE = 16 * 1024 * 1024
 STREAM_BUF = 262144  # 256 KB slices for continuous progress updates
 CONCURRENCY = 6
 ALLOW_ALL_DRIVES = False
+ALLOW_BROWSE = False
+pair_prompt = None
 
 DEVICE_ID = str(uuid.uuid4())[:8]
 DEVICE_NAME = socket.gethostname()
@@ -1034,18 +1041,34 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
             if changed:
                 ui_update_transfer(batch, f"Sending to {target_name}", None, changed)
 
-    ui_start_transfer(batch, f"Waiting for {target_name} to accept", files, stop, stop)
+    paused = threading.Event()
+    stop.paused = paused
+    ui_start_transfer(batch, f"Pairing with {target_name}", files, stop, stop)
     callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_int)
 
     @callback
     def notify(i, count, state):
+        if state == 5:
+            try:
+                return int(bool(pair_prompt and pair_prompt(target_name, pairing_code(count))))
+            except Exception:
+                return 0
+        while state in (0, 6) and paused.is_set():
+            with lock:
+                if states[i] == "Cancelled":
+                    return 0
+            time.sleep(.08)
         with lock:
             if i == -1:
+                ui_update_transfer(batch, f"Waiting for {target_name} to accept", None)
                 return int(any(s not in finished for s in states))
             if state == 4:
                 return int(states[i] != "Cancelled")
             if states[i] == "Cancelled" and state != 1:
                 return 0
+            if state == 6:
+                ui_update_transfer(batch, f"Reconnecting to {target_name}…", None)
+                return 1
             now = time.monotonic()
             if start[0] is None:
                 start[0] = now
@@ -1064,16 +1087,15 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
             return 1
 
     try:
-        from pathlib import Path
-        lib = "justdrop.dll" if platform.system() == "Windows" else "libjustdrop.so"
-        engine = ctypes.CDLL(str(Path(__file__).resolve().with_name(lib)))
+        engine = native_engine()
         engine.jd_send.argtypes = [ctypes.c_char_p, callback]
         engine.jd_send.restype = ctypes.c_int
         manifest = json.dumps(dict(host=target_ip, port=target_port, device=DEVICE_NAME, files=files)).encode()
         code = engine.jd_send(manifest, notify)
         message = {1: "Some files could not be sent", 2: f"Declined by {target_name}",
                    3: "Transfer cancelled", 4: "Cannot read the selected files",
-                   5: "Check the device address and file selection", 6: "Approval timed out"}.get(code)
+                   5: "Check the device address and file selection", 6: "Approval timed out",
+                   7: "Pairing failed. Check the code and use version 2.1 or later on both devices."}.get(code)
     except Exception as exc:
         code, message = 1, f"Transfer engine unavailable: {exc}"
     done = states.count("Done")
@@ -2693,7 +2715,66 @@ APP_HTML = r"""<!DOCTYPE html>
 """
 
 
+def native_engine():
+    lib = "justdrop.dll" if platform.system() == "Windows" else "libjustdrop.so"
+    return ctypes.CDLL(str(Path(__file__).resolve().with_name(lib)))
+
+
+def pairing_code(number):
+    digits = f"{number:012X}"
+    return " ".join(digits[i:i+4] for i in (0, 4, 8))
+
+
+def secure_context():
+    generate = native_engine().jd_identity
+    generate.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    generate.restype = ctypes.c_size_t
+    data = ctypes.create_string_buffer(8192)
+    size = generate(data, len(data))
+    if not size:
+        raise RuntimeError("Cannot generate transfer certificate")
+    cert, key = data.raw[:size].decode("ascii").split(":")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    with tempfile.TemporaryDirectory() as folder:
+        pem = Path(folder) / "identity.pem"
+        with pem.open("xb") as out:
+            for label, content in [(b"CERTIFICATE", cert), (b"PRIVATE KEY", key)]:
+                out.write(b"-----BEGIN " + label + b"-----\n")
+                out.write(base64.encodebytes(bytes.fromhex(content)))
+                out.write(b"-----END " + label + b"-----\n")
+        context.load_cert_chain(str(pem))
+    return context, cert
+
+
 class HighSpeedHTTPServer(ThreadingHTTPServer):
+    secure = None
+
+    def start_secure(self, port=0):
+        context, cert = secure_context()
+        tls = HighSpeedHTTPServer((self.server_address[0], port), FileTransferHandler)
+        tls.context = context
+        self.secure = tls
+        self.pair_info = dict(certificate=cert, port=tls.server_port)
+        fingerprint = hashlib.sha256(bytes.fromhex(cert)).hexdigest()[:12]
+        self.code = pairing_code(int(fingerprint, 16))
+        threading.Thread(target=tls.serve_forever, args=(.1,), daemon=True).start()
+
+    def finish_request(self, request, client_address):
+        if hasattr(self, "context"):
+            request.settimeout(90)
+            with self.context.wrap_socket(request, server_side=True) as stream:
+                super().finish_request(stream, client_address)
+        else:
+            super().finish_request(request, client_address)
+
+    def server_close(self):
+        if self.secure:
+            self.secure.shutdown()
+            self.secure.server_close()
+            self.secure = None
+        super().server_close()
+
     daemon_threads = True
     allow_reuse_address = sys.platform != "win32"
     request_queue_size = 64
@@ -3156,6 +3237,9 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             else:
                 self.send_error(404)
 
+        elif parsed.path == "/pair" and self.server.secure:
+            self._send_json(self.server.pair_info)
+
         elif parsed.path == "/api/device":
             self._send_json(device_identity())
 
@@ -3299,6 +3383,9 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 self._send_text("SESSION_CANCELLED", status=410)
                 return
             self._serve_relay_zip(offer)
+
+        elif parsed.path in ("/api/browse", "/download") and not ALLOW_BROWSE:
+            self._send_json({"error": "On the other computer, enable Share save folder in Settings."}, status=403)
 
         elif parsed.path == "/api/browse":
             req_path = params.get("path", [""])[0]
@@ -3718,6 +3805,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     "device": device_name,
                     "files": tracked_files,
                     "in_flight": {},
+                    "encrypted": isinstance(self.connection, ssl.SSLSocket),
                     "cancelled_files": set(),
                     "total_bytes": total_bytes,
                     "dest_dir": UPLOAD_DIR,
@@ -4043,9 +4131,13 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
                     data = json.loads(r.read().decode("utf-8"))
                 win.after(0, lambda: _render(data))
             except Exception as e:
-                win.after(0, lambda err=str(e): ctk.CTkLabel(
-                    scroll, text=f"Could not connect to {peer_ip}:{peer_port}\\n{err}",
-                    text_color=ui.RED, wraplength=400).pack(pady=24))
+                reason = ("Browsing is off. On the other computer, open Settings and enable Share save folder."
+                          if getattr(e, "code", 0) == 403 else f"Could not connect to {peer_ip}:{peer_port}\n{e}")
+
+                def unavailable():
+                    path_lbl.configure(text="Folder unavailable")
+                    ctk.CTkLabel(scroll, text=reason, text_color=ui.MUTED, wraplength=400).pack(pady=24)
+                win.after(0, unavailable)
 
         threading.Thread(target=_fetch, daemon=True).start()
 
@@ -4116,6 +4208,11 @@ def start_http_server():
     for candidate in range(8000, 8020):
         try:
             srv = HighSpeedHTTPServer((HOST, candidate), FileTransferHandler)
+            try:
+                srv.start_secure(candidate + 20)
+            except Exception:
+                srv.server_close()
+                raise
             PORT = candidate
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             return srv
@@ -4124,7 +4221,7 @@ def start_http_server():
     raise RuntimeError("Ports 8000–8019 are all in use.")
 # ---- SLEEK MODERN DESKTOP GUI (WINDOWS & LINUX) ----
 def launch_gui():
-    global transfer_feed, approval_prompt_callback
+    global transfer_feed, approval_prompt_callback, pair_prompt
 
     set_windows_app_id()
     os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -4149,6 +4246,21 @@ def launch_gui():
     else:
         root = ctk.CTk(fg_color=ui.BG)
 
+    def compare_code(name, code):
+        answer = []
+        ready = threading.Event()
+
+        def confirm():
+            try:
+                answer.append(messagebox.askyesno("Pair for encrypted transfer",
+                    f"Does {name} show this pairing code?\n\n{code}\n\nOnly continue if the codes match.",
+                    parent=root, default="no"))
+            finally:
+                ready.set()
+        root.after(0, confirm)
+        return ready.wait(120) and bool(answer and answer[0])
+
+    pair_prompt = compare_code
     root.title("Just Drop it")
     # Leave the title bar and transfer controls clear of the taskbar.
     scale = ctk.ScalingTracker.get_window_scaling(root)
@@ -4183,7 +4295,7 @@ def launch_gui():
             subprocess.Popen(["open" if platform.system() == "Darwin" else "xdg-open", UPLOAD_DIR])
 
     def settings():
-        win = ui.dialog(root, "Settings", 500, 355, apply_window_branding, modal=True)
+        win = ui.dialog(root, "Settings", 500, 445, apply_window_branding, modal=True)
         ui.label(win, "Settings", 22, bold=True).pack(anchor="w", padx=22, pady=(18, 15))
         save = ui.frame(win, ui.CARD, 16, True)
         save.pack(fill="x", padx=20)
@@ -4198,6 +4310,18 @@ def launch_gui():
 
         ui.button(save, "Change folder", change_folder, "folder", width=152, height=34).pack(
             anchor="w", padx=16, pady=(12, 14))
+        sharing = ui.frame(win, ui.CARD, 16, True)
+        sharing.pack(fill="x", padx=20, pady=(12, 0))
+        allow = tk.BooleanVar(master=win, value=ALLOW_BROWSE)
+
+        def toggle_browsing():
+            global ALLOW_BROWSE
+            ALLOW_BROWSE = allow.get()
+
+        ctk.CTkSwitch(sharing, text="", variable=allow, command=toggle_browsing, width=48).pack(side="right", padx=16)
+        ui.label(sharing, "Share save folder", 15, bold=True).pack(anchor="w", padx=16, pady=(12, 4))
+        ui.label(sharing, "Anyone on this network can browse and download files over unencrypted HTTP.",
+                 13, ui.MUTED, wraplength=330, justify="left").pack(anchor="w", padx=16, pady=(0, 12))
         scope = ui.frame(win, ui.CARD, 16, True)
         scope.pack(fill="x", padx=20, pady=12)
         browse = tk.BooleanVar(master=win, value=ALLOW_ALL_DRIVES)
@@ -4209,7 +4333,7 @@ def launch_gui():
         ctk.CTkSwitch(scope, text="", variable=browse, command=toggle, width=48,
                       progress_color=ui.PRIMARY, button_color=ui.INK).pack(side="right", padx=14)
         ui.label(scope, "Allow browsing all drives", 15, bold=True).pack(anchor="w", padx=16, pady=(14, 5))
-        ui.label(scope, "When off, nearby devices can only browse and download from your save folder.",
+        ui.label(scope, "Applies only when Share save folder is on. Leave this off to limit access to the save folder.",
                  13, ui.MUTED, wraplength=330, justify="left").pack(anchor="w", padx=16, pady=(0, 14))
 
     def help_window():
@@ -4218,7 +4342,7 @@ def launch_gui():
         for icon, title, body in [
             ("send", "Send to a nearby device", "Open Just Drop it on both devices on the same Wi-Fi. Add files, choose Send and accept on the receiver."),
             ("qr", "Connect through a browser", "Scan QR & link to send files to this PC. Use Send via QR to share the files you selected."),
-            ("folder", "Receive and browse", "Keep this window open to accept transfers. Anyone on your network can browse the save folder. Use a trusted network."),
+            ("folder", "Receive and browse", "Keep this window open to accept transfers. Enable Share save folder in Settings only on trusted networks."),
             ("link", "Device missing?", "Try Connect by IP with the address on the other screen. Check the firewall and guest Wi-Fi settings."),
         ]:
             line = ui.frame(win)
@@ -4254,6 +4378,7 @@ def launch_gui():
                              compound="left")
     network_label.pack(side="right")
     banner = ui.Banner(page, short_path(DEVICE_NAME, 25), show_qr, copy_address, 186)
+    banner.code = server.code
     banner.pack(fill="x")
 
     footer = ui.frame(page)
@@ -4582,7 +4707,10 @@ def launch_gui():
                 if modal.winfo_exists():
                     modal.destroy()
 
-            ctk.CTkLabel(modal, text="Receive files?", text_color=ui.INK, font=(ui.FONT, 22, "bold")).pack(side="top", pady=(16, 2))
+            with sessions_guard:
+                encrypted = transfer_sessions.get(session_id, {}).get("encrypted", False)
+            heading = "Receive encrypted transfer?" if encrypted else "Receive unencrypted transfer?"
+            ctk.CTkLabel(modal, text=heading, text_color=ui.INK, font=(ui.FONT, 22, "bold")).pack(side="top", pady=(16, 2))
             sub_lbl = ctk.CTkLabel(
                 modal,
                 text="",

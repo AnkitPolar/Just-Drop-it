@@ -81,13 +81,13 @@ class TransferTest {
                 copyExactly(stream, ByteArrayOutputStream(), file.size)
                 received.add(file.name)
             }, { _, _, accept -> accept(true) }, { if (!atSender) cancelFirst(it) }, "127.0.0.1")
-            receiver.start()
+            receiver.startPaired(java.io.File(checkNotNull(System.getProperty("java.io.tmpdir"))))
             try {
                 val files = listOf(
                     SharedFile("0", "first.bin", 4194304) { ByteArray(4194304).inputStream() },
                     SharedFile("1", "second.bin", 9) { ByteArray(9).inputStream() }
                 )
-                PeerSender(receiver.self.copy(ip = "127.0.0.1", port = receiver.listeningPort)) {
+                PeerSender(receiver.self.copy(ip = "127.0.0.1", port = receiver.listeningPort), { it == receiver.code }) {
                     updates.add(it)
                     if (atSender) cancelFirst(it)
                 }.send("Sender", files)
@@ -100,22 +100,39 @@ class TransferTest {
         }
     }
 
-    @Test fun twoPhonesTransferOverHttp() {
+    @Test fun pausedSenderWaitsAndCanStillBeCancelled() {
+        val events = mutableListOf<TransferUpdate>()
+        val transfer = Transfer("image", 5, { events.add(it) }, canPause = true)
+        transfer.start("Sending")
+        events.last().pause!!.invoke()
+        assertTrue(events.last().paused)
+        val worker = java.util.concurrent.FutureTask { transfer.awaitResume() }
+        Thread(worker).start()
+        Thread.sleep(150)
+        assertFalse(worker.isDone)
+        events.last().pause!!.invoke()
+        assertTrue(worker.get(2, java.util.concurrent.TimeUnit.SECONDS))
+        events.last().pause!!.invoke()
+        events.last().cancel!!.invoke()
+        assertFalse(transfer.awaitResume())
+    }
+
+    @Test fun twoPhonesTransferOverPinnedTls() {
         val received = mutableMapOf<String, ByteArray>()
         val receiver = LocalServer(Peer.local("Receiver", 0), { file, input ->
             val output = ByteArrayOutputStream()
             copyExactly(input, output, file.size)
             received[file.name] = output.toByteArray()
         }, { _, _, accept -> accept(true) }, {}, "127.0.0.1")
-        receiver.start()
+        receiver.startPaired(java.io.File(checkNotNull(System.getProperty("java.io.tmpdir"))))
         try {
-            val data = ByteArray(512 * 1024 + 55) { (it % 255).toByte() }
+            val data = ByteArray(5 * 1024 * 1024 + 55) { (it % 255).toByte() }
             val files = listOf(
                 SharedFile("0", "a + b 50% ✓.bin", data.size.toLong()) { data.inputStream() },
                 SharedFile("1", "zero.txt", 0L) { byteArrayOf().inputStream() }
             )
             val updates = mutableListOf<TransferUpdate>()
-            PeerSender(receiver.self.copy(ip = "127.0.0.1", port = receiver.listeningPort)) { updates.add(it) }
+            PeerSender(receiver.self.copy(ip = "127.0.0.1", port = receiver.listeningPort), { it == receiver.code }) { updates.add(it) }
                 .send("Sender", files)
             assertTrue(updates.any { it.running && it.percent != null })
             assertFalse(updates.last().running)

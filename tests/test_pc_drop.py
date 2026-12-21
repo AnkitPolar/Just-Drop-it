@@ -84,6 +84,8 @@ class DesktopTransferTests(unittest.TestCase):
         self.receiver = load_pc(self.dest)
         self.receiver["approval_prompt_callback"] = self.approve
         server = self.receiver["HighSpeedHTTPServer"](("127.0.0.1", 0), self.receiver["FileTransferHandler"])
+        server.start_secure()
+        self.sender["pair_prompt"] = lambda _, code: code == server.code
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
@@ -113,6 +115,11 @@ class DesktopTransferTests(unittest.TestCase):
         self.assertFalse(list(self.dest.rglob("*.part")))
         client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         self.addCleanup(client.close)
+        client.request("GET", "/api/browse?" + urllib.parse.urlencode({"path": str(output)}))
+        blocked = client.getresponse()
+        self.assertEqual(blocked.status, 403)
+        blocked.read()
+        self.receiver["ALLOW_BROWSE"] = True
         client.request("GET", "/api/browse?" + urllib.parse.urlencode({"path": str(output)}))
         files = json.loads(client.getresponse().read())["entries"]
         self.assertEqual({x["name"] for x in files}, {"file + 50%.bin", "empty"})
@@ -152,6 +159,52 @@ class DesktopTransferTests(unittest.TestCase):
             f.write_bytes(b"data")
         self.sender["send_files_to_peer_thread"]("127.0.0.1", self.port, "PC", list(map(str, files)))
         self.assertEqual([p.name for p in self.dest.iterdir()], ["keep.bin"])
+
+    def test_pause_and_replay_interrupted_chunk(self):
+        path = self.src / "recover.bin"
+        path.write_bytes(b"packet" * 400000)
+        ready = threading.Event()
+        paused = []
+        attempts = []
+        class Feed:
+            def start(self, key, title, files, stop, cancel):
+                paused.append(stop.paused)
+                stop.paused.set()
+
+            def update(self, key, title, *args):
+                if title.startswith("Waiting"):
+                    ready.set()
+        handler = self.receiver["FileTransferHandler"]
+        process = handler.do_POST
+
+        def disconnect_once(request):
+            if request.path.startswith("/upload_chunk?"):
+                attempts.append(request.path)
+                if len(attempts) == 1:
+                    request.rfile.read(1024)
+                    request.close_connection = True
+                    return
+            process(request)
+        handler.do_POST = disconnect_once
+        self.sender["transfer_feed"] = Feed()
+        result = []
+        worker = threading.Thread(target=lambda: result.append(self.send(path)), daemon=True)
+        worker.start()
+        self.assertTrue(ready.wait(5))
+        time.sleep(.4)
+        self.assertFalse(attempts)
+        paused[0].clear()
+        worker.join(15)
+        self.assertTrue(result and result[0][0], result)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual((self.dest / path.name).read_bytes(), path.read_bytes())
+
+    def test_pairing_declined_sends_no_offer(self):
+        self.sender["pair_prompt"] = lambda *_: False
+        path = self.src / "private.txt"
+        path.write_text("private")
+        self.assertFalse(self.send(path)[0])
+        self.assertFalse(self.receiver["transfer_sessions"])
 
     def test_rejected_transfer(self):
         def decline(sid, *_):

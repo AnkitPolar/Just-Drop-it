@@ -33,6 +33,7 @@ internal class HomeView(
     private val devices = ctx.column()
     private val activity = ctx.column()
     private val share = ctx.label("", 14, Palette.cyan, true)
+    val pairing = ctx.label("", 13, Palette.cyan, true)
     private val history = linkedMapOf<String, TransferUpdate>()
     private val progressViews = mutableMapOf<String, (Int) -> Unit>()
     private var previousPeers: List<Peer>? = null
@@ -76,6 +77,7 @@ internal class HomeView(
             letterSpacing = -0.025f
         }, top = 9)
         identity.put(address, top = 5)
+        identity.put(pairing, top = 4)
         identity.put(ctx.button("QR & link", R.drawable.ic_qr, onBrowser, ink, 0xFF252750.toInt()).apply {
             pad(18, 10)
             contentDescription = "Show QR code and browser link"
@@ -303,6 +305,12 @@ internal class HomeView(
                 setImageResource(R.drawable.ic_check)
                 setColorFilter(green)
             }, start = 8, width = 20, height = 20)
+            if (item.running && item.pause != null) {
+                lines.put(label(if (item.paused) "Resume" else "Pause", 13, blue, true).apply {
+                    gravity = Gravity.CENTER
+                    action(surface(soft, 13), item.pause)
+                }, top = 7, width = 84, height = 48)
+            }
             if (item.running && item.cancel != null) {
                 info.put(label("Cancel", 13, Palette.red, true).apply {
                     gravity = Gravity.CENTER

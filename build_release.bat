@@ -5,7 +5,7 @@ pip install -r requirements.txt
 
 echo.
 echo [2/3] Building standalone PC Drop.exe...
-pyinstaller --clean --noconfirm --onefile --windowed --icon=icon.ico --add-data "icon.ico;." --collect-all customtkinter --hidden-import PIL._tkinter_finder --name "PC Drop" PC_Drop.pyw
+pyinstaller --clean --noconfirm --onefile --windowed --icon=icon.ico --add-data "icon.ico;." --add-data "desktop_assets;desktop_assets" --collect-all customtkinter --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --name "PC Drop" PC_Drop.pyw
 if errorlevel 1 (
     echo PyInstaller build failed.
     pause
@@ -26,12 +26,18 @@ if "%ISCC%"=="" (
     exit /b 0
 )
 
-"%ISCC%" installer.iss
+rem Build on the Windows temp volume so the resource editor can embed the icon.
+set "SETUP_TEMP=%TEMP%\PCDropSetup-%RANDOM%-%RANDOM%"
+mkdir "%SETUP_TEMP%" || exit /b 1
+"%ISCC%" "/O%SETUP_TEMP%" installer.iss
 if errorlevel 1 (
     echo Inno Setup compilation failed.
     pause
     exit /b 1
 )
+if not exist "Output" mkdir "Output"
+move /Y "%SETUP_TEMP%\PC_Drop_Setup.exe" "Output\PC_Drop_Setup.exe" >nul || exit /b 1
+rmdir "%SETUP_TEMP%"
 
 echo.
 echo Build complete!

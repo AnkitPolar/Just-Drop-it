@@ -15,6 +15,7 @@ permissions:
 
 jobs:
   build-appimage:
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'PC_Drop-x86_64.AppImage')
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -23,7 +24,7 @@ jobs:
       - name: Install system Tkinter and packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk python3-venv curl file
+          sudo apt-get install -y python3-tk python3-venv curl file xvfb xauth
 
       - name: Set up Python environment and install dependencies
         run: |
@@ -36,7 +37,30 @@ jobs:
           sed -i 's/\r$//' build_linux_appimage.sh
           chmod +x build_linux_appimage.sh
           source .venv/bin/activate
+          python -m unittest discover -s tests -v
           ./build_linux_appimage.sh
+
+      - name: Check the packaged desktop on a virtual display
+        run: |
+          ./Output/PC_Drop-x86_64.AppImage --appimage-extract > /dev/null
+          test -f squashfs-root/usr/bin/pc-drop/_internal/desktop_assets/desktop.png
+          export HOME="$(mktemp -d)"
+          xvfb-run -a bash -e <<'CHECK'
+          ./squashfs-root/AppRun &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            kill -0 "$app_pid"
+            if curl --silent --fail --max-time 2 http://127.0.0.1:8000/api/device > "$HOME/device.json"; then
+              python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["type"] == "pc"' "$HOME/device.json"
+              sleep 3
+              kill -0 "$app_pid"
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+          CHECK
 
       - name: Upload AppImage as workflow artifact
         uses: actions/upload-artifact@v4
@@ -51,7 +75,7 @@ jobs:
           TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" Output/PC_Drop-x86_64.AppImage --clobber
+            gh release upload "$TAG" Output/PC_Drop-x86_64.AppImage
           else
             gh release create "$TAG" Output/PC_Drop-x86_64.AppImage \
               --title "PC Drop $TAG" \

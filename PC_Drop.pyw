@@ -3,6 +3,7 @@ import ctypes
 import ctypes.wintypes
 import http.client
 import io
+import ipaddress
 import json
 import os
 import platform
@@ -17,14 +18,18 @@ import traceback
 import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 import zipfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import queue as pyqueue
 
+from lan import Discovery, local_interfaces
+
 try:
     import customtkinter as ctk
+    import desktop_ui as ui
     HAS_CTK = True
 except ImportError:
     HAS_CTK = False
@@ -44,35 +49,14 @@ except ImportError:
 
 HOST = "0.0.0.0"
 PORT = 8000
-DISCOVERY_PORT = 53318
 CHUNK_SIZE = 16 * 1024 * 1024
 STREAM_BUF = 262144  # 256 KB slices for continuous progress updates
 CONCURRENCY = 6
-ALLOW_ALL_DRIVES = True
+ALLOW_ALL_DRIVES = False
 
 DEVICE_ID = str(uuid.uuid4())[:8]
 DEVICE_NAME = socket.gethostname()
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".pc_drop_config.json")
-
-# True Pitch-Black Dark Palette
-C_BG = "#09090b"
-C_SIDEBAR = "#0e0e11"
-C_CARD = "#141418"
-C_CARD_ALT = "#1c1c22"
-C_BORDER = "#24242c"
-C_HOVER = "#27272f"
-C_SCROLL = "#27272f"
-C_SCROLL_HOV = "#3f3f46"
-C_ACCENT = "#6366f1"
-C_ACCENT_HOV = "#4f46e5"
-C_SKY = "#38bdf8"
-C_GREEN = "#10b981"
-C_GREEN_HOV = "#059669"
-C_RED = "#f87171"
-C_RED_HOV = "#2a1419"
-C_TEXT = "#f4f4f5"
-C_MUTED = "#a1a1aa"
-C_DIM = "#71717a"
 
 _CACHED_ICON_PNG = None
 _CACHED_ICON_ICO = None
@@ -195,21 +179,6 @@ def apply_dark_titlebar(window):
         return
     try:
         window.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
-        val = ctypes.c_int(2)
-        for attr in (20, 19):
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
-        color = ctypes.c_int(0x001C1311)  # #09090b in 0x00BBGGRR
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(color), ctypes.sizeof(color))
-    except Exception:
-        pass
-
-
-def apply_dark_titlebar(window):
-    if platform.system() != "Windows":
-        return
-    try:
-        window.update_idletasks()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.GetParent.argtypes = [ctypes.wintypes.HWND]
         user32.GetParent.restype = ctypes.wintypes.HWND
@@ -227,7 +196,7 @@ def apply_dark_titlebar(window):
         dark_flag = ctypes.c_int(1)  # Win32 TRUE
         for attr in (20, 19):
             dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(dark_flag), ctypes.sizeof(dark_flag))
-        caption_color = ctypes.c_int(0x000B0909)  # #09090b in 0x00BBGGRR
+        caption_color = ctypes.c_int(0x00150D0B)  # #0b0d15 in 0x00BBGGRR
         dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
     except Exception:
         pass
@@ -386,14 +355,8 @@ def load_upload_dir():
                 return saved
         except Exception:
             pass
-    if platform.system() == "Windows" and os.path.isdir(r"E:\Movies"):
-        return r"E:\Movies"
     fallback = os.path.join(os.path.expanduser("~"), "Downloads", "PC Drop")
-    try:
-        os.makedirs(fallback, exist_ok=True)
-        return fallback
-    except Exception:
-        return os.path.expanduser("~")
+    return fallback  # launch_gui creates the folder before starting the server.
 
 
 def save_upload_dir_config(path):
@@ -424,19 +387,9 @@ pushes_guard = threading.Lock()
 phone_relays = {}
 relays_guard = threading.Lock()
 
-nearby_peers = {}
-peers_guard = threading.Lock()
+discovery = None
 
-ui_state_lock = threading.Lock()
-ui_pending_state = {
-    "transfer_id": None,
-    "header_text": None,
-    "overall_pct": None,
-    "state": "idle",
-    "file_updates": {},
-}
-
-transfer_ui_hooks = {}
+transfer_feed = None
 approval_prompt_callback = None
 folder_change_listeners = []
 
@@ -467,16 +420,12 @@ def set_default_save_dir(new_dir):
 
 def _probe_local_ip():
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        try:
-            return socket.gethostbyname(socket.gethostname())
-        except Exception:
-            return "127.0.0.1"
+        interfaces = local_interfaces()
+        if interfaces:
+            return str(interfaces[0].ip)
+    except OSError:
+        pass
+    return None
 
 
 def _probe_network_name(current_ip):
@@ -492,7 +441,7 @@ def _probe_network_name(current_ip):
             m = re.search(r"^\s*SSID\s*:\s*(.+)$", out, re.MULTILINE)
             if m and m.group(1).strip():
                 return m.group(1).strip()
-            if current_ip.startswith("192.168.137."):
+            if current_ip and current_ip.startswith("192.168.137."):
                 return "Mobile Hotspot"
             return "Local Network"
         elif system == "Darwin":
@@ -599,8 +548,8 @@ def get_quick_locations():
 
 def is_within_upload_dir(target_path):
     try:
-        base = os.path.abspath(UPLOAD_DIR)
-        real = os.path.abspath(target_path)
+        base = os.path.realpath(UPLOAD_DIR)
+        real = os.path.realpath(target_path)
         return os.path.commonpath([base, real]) == base
     except ValueError:
         return False
@@ -787,31 +736,13 @@ def cancel_incoming_single_file(session_id, raw_rel_name):
 
 
 def ui_start_transfer(transfer_id, title, files_list, cancel_all_fn, cancel_file_fn=None):
-    with ui_state_lock:
-        ui_pending_state["transfer_id"] = transfer_id
-        ui_pending_state["header_text"] = title
-        ui_pending_state["overall_pct"] = 0.0
-        ui_pending_state["state"] = "active"
-        ui_pending_state["file_updates"] = {}
-    fn = transfer_ui_hooks.get("start")
-    if callable(fn):
-        try:
-            fn(transfer_id, title, files_list, cancel_all_fn, cancel_file_fn)
-        except Exception:
-            pass
+    if transfer_feed:
+        transfer_feed.start(transfer_id, title, files_list, cancel_all_fn, cancel_file_fn)
 
 
 def ui_update_transfer(transfer_id, header_text, overall_pct, file_updates=None, state="active"):
-    with ui_state_lock:
-        if ui_pending_state["transfer_id"] != transfer_id:
-            return
-        ui_pending_state["header_text"] = header_text
-        if overall_pct is not None:
-            ui_pending_state["overall_pct"] = max(0.0, min(1.0, float(overall_pct)))
-        ui_pending_state["state"] = state
-        if file_updates:
-            for k, v in file_updates.items():
-                ui_pending_state["file_updates"][str(k)] = v
+    if transfer_feed:
+        transfer_feed.update(transfer_id, header_text, overall_pct, file_updates, state)
 
 
 def send_pc_notification(title, message):
@@ -897,86 +828,20 @@ class ChunkedZipStream:
 
 
 # ---- LAN DEVICE DISCOVERY ----
+def device_identity():
+    return {"app": "pcdrop", "id": DEVICE_ID, "type": "pc", "name": DEVICE_NAME, "port": PORT}
+
+
 def start_discovery_service():
-    def _listener():
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", DISCOVERY_PORT))
-            sock.settimeout(2.0)
-        except Exception:
-            return
-
-        while True:
-            try:
-                data, addr = sock.recvfrom(1024)
-                msg = json.loads(data.decode("utf-8", errors="ignore"))
-                if msg.get("app") != "pcdrop" or msg.get("id") == DEVICE_ID:
-                    continue
-                peer_id = str(msg["id"])
-                with peers_guard:
-                    nearby_peers[peer_id] = {
-                        "id": peer_id,
-                        "type": "pc",
-                        "name": str(msg.get("name") or addr[0]),
-                        "ip": addr[0],
-                        "port": int(msg.get("port", 8000)),
-                        "last_seen": time.time(),
-                    }
-            except socket.timeout:
-                pass
-            except Exception:
-                pass
-
-            now = time.time()
-            with peers_guard:
-                stale = [pid for pid, info in nearby_peers.items() if now - info["last_seen"] > 10]
-                for pid in stale:
-                    nearby_peers.pop(pid, None)
-
-    def _broadcaster():
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        except Exception:
-            return
-
-        while True:
-            try:
-                local_ip = get_local_ip()
-                payload = json.dumps({
-                    "app": "pcdrop",
-                    "id": DEVICE_ID,
-                    "name": DEVICE_NAME,
-                    "port": PORT,
-                }).encode("utf-8")
-
-                targets = {"255.255.255.255", "192.168.137.255"}
-                parts = local_ip.split(".")
-                if len(parts) == 4:
-                    targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.255")
-
-                for tgt in targets:
-                    try:
-                        sock.sendto(payload, (tgt, DISCOVERY_PORT))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            time.sleep(2.0)
-
-    threading.Thread(target=_listener, daemon=True).start()
-    threading.Thread(target=_broadcaster, daemon=True).start()
+    global discovery
+    discovery = Discovery(device_identity())
+    discovery.start()
 
 
 def get_active_devices(exclude_client_id=None):
     now = time.time()
     my_ip = get_local_ip()
-    devices = []
-    with peers_guard:
-        for info in nearby_peers.values():
-            if now - info["last_seen"] <= 10:
-                devices.append(dict(info))
+    devices = discovery.devices() if discovery else []
     with web_clients_guard:
         stale = [cid for cid, info in web_clients.items() if now - info["last_seen"] > 35]
         for cid in stale:
@@ -1160,6 +1025,8 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
             "cancel_event": threading.Event(),
         })
     if not items:
+        if on_finish:
+            on_finish(False, "Choose at least one available file.")
         return
 
     sent_lock = threading.Lock()
@@ -1263,14 +1130,24 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
         conn = http.client.HTTPConnection(target_ip, target_port, timeout=15)
         conn.request("POST", "/request_upload", body=req_payload, headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
-        req_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        body = resp.read()
         conn.close()
+        if resp.status != 200:
+            raise RuntimeError(f"Upload request failed (HTTP {resp.status}). Check the address and PC Drop version.")
+        req_data = json.loads(body)
+        stream_upload = req_data.get("mode") == "stream"
 
         session_id = req_data.get("session_id")
         session_ref[0] = session_id
         status = req_data.get("status")
 
+        deadline = time.monotonic() + 120
         while status == "pending":
+            if time.monotonic() >= deadline:
+                cancel_all()
+                if on_finish:
+                    on_finish(False, f"No approval from {target_name} within two minutes.")
+                return
             if cancel_ev.is_set():
                 return
             time.sleep(0.5)
@@ -1298,6 +1175,12 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
             if cancel_ev.is_set():
                 return
             if item["cancel_event"].is_set():
+                continue
+            if stream_upload:
+                # Android writes the request body directly to Downloads.
+                item["status"] = "Sending"
+                remaining_map[item["key"]] = 1
+                global_chunks.append((item, 0, item["size"]))
                 continue
             c = http.client.HTTPConnection(target_ip, target_port, timeout=15)
             c.request(
@@ -1366,13 +1249,15 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
                 "total": item["size"],
             })
 
-            for attempt in range(5):
+            # A stream may already be committed if the final reply was lost.
+            attempts = 1 if stream_upload else 5
+            for attempt in range(attempts):
                 if cancel_ev.is_set() or item["cancel_event"].is_set():
                     return
                 c = None
                 try:
                     c = http.client.HTTPConnection(target_ip, target_port, timeout=60)
-                    c.putrequest("POST", "/upload_chunk?" + qs)
+                    c.putrequest("POST", ("/upload?" if stream_upload else "/upload_chunk?") + qs)
                     c.putheader("Content-Type", "application/octet-stream")
                     c.putheader("Content-Length", str(length))
                     c.endheaders()
@@ -1389,7 +1274,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
                                     return
                                 buf = f.read(min(STREAM_BUF, rem))
                                 if not buf:
-                                    break
+                                    raise OSError("Source file changed during transfer")
                                 c.send(buf)
                                 rem -= len(buf)
                                 sent_here += len(buf)
@@ -1430,9 +1315,8 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
                             pct = compute_overall()
                         ui_update_transfer(transfer_id, f"Sending to {target_name} ({int(pct * 100)}%)", pct, {item["key"]: (0.0, "Cancelled")}, state="active")
                         return
-                    if r.status in (403, 410):
-                        cancel_ev.set()
-                        return
+                    if r.status in (403, 410) or attempt + 1 == attempts:
+                        raise OSError(f"Upload failed (HTTP {r.status}): {r_txt[:120]}")
                 except Exception:
                     with sent_lock:
                         item["in_flight"].pop(off, None)
@@ -1441,7 +1325,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
                             c.close()
                         except Exception:
                             pass
-                    if cancel_ev.is_set() or item["cancel_event"].is_set() or attempt == 4:
+                    if cancel_ev.is_set() or item["cancel_event"].is_set() or attempt + 1 == attempts:
                         raise
                     time.sleep(0.5)
 
@@ -1476,7 +1360,8 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
                 )
 
             if should_finalize and not cancel_ev.is_set() and not item["cancel_event"].is_set():
-                ok = _finalize_remote_file(target_ip, target_port, session_id, item["name"], item["size"], cancel_ev, item["cancel_event"])
+                ok = stream_upload or _finalize_remote_file(
+                    target_ip, target_port, session_id, item["name"], item["size"], cancel_ev, item["cancel_event"])
                 if ok:
                     with sent_lock:
                         item["status"] = "Done"
@@ -1492,7 +1377,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
                     )
 
         if global_chunks:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(CONCURRENCY, len(global_chunks))) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1 if stream_upload else min(CONCURRENCY, len(global_chunks))) as pool:
                 futs = [pool.submit(upload_one_chunk, t) for t in global_chunks]
                 for fut in futs:
                     fut.result()
@@ -1555,7 +1440,7 @@ def _finalize_remote_file(target_ip, target_port, session_id, filename, total, c
             if cancel_ev.is_set() or file_cancel_ev.is_set() or attempt == 4:
                 raise
             time.sleep(0.5)
-    return False
+    raise OSError(f"Could not finish saving {filename} (HTTP {r.status})")
 
 
 def download_from_peer_thread(target_ip, target_port, remote_path, filename, total_size, dest_dir):
@@ -1586,7 +1471,7 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
         start_t = time.time()
         last_ui = 0.0
 
-        with urllib.request.urlopen(req, timeout=30) as resp, open(dest_part, "wb") as out:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as resp, open(dest_part, "wb") as out:
             expected = int(resp.headers.get("Content-Length", total_size or 0))
             while not cancel_ev.is_set():
                 buf = resp.read(STREAM_BUF)
@@ -2182,7 +2067,16 @@ APP_HTML = r"""<!DOCTYPE html>
       bar.appendChild(hostChip);
 
       for (const d of availableTargets) {
-        if (d.type !== 'phone' && d.type !== 'web') continue;
+        if (d.type === 'android' || d.type === 'pc') {
+          const link = document.createElement('a');
+          link.className = 'target-chip';
+          link.href = 'http://' + d.ip + ':' + d.port + '/';
+          link.textContent = 'Open ' + d.name + ' ↗';
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          bar.appendChild(link);
+          continue;
+        }
         const chip = document.createElement('button');
         chip.type = 'button';
         const isSel = selectedTarget.id === d.id;
@@ -2862,7 +2756,7 @@ APP_HTML = r"""<!DOCTYPE html>
           const poll = await fetch('/api/relay/info?offer_id=' + encodeURIComponent(currentSessionId), { cache: 'no-store' });
           if (!poll.ok) throw new Error('Relay session closed.');
           const st = await poll.json();
-          if (st.status === 'accepted') { toast.style.display = 'none'; return currentSessionId; }
+          if (st.status === 'accepted' || st.status === 'done') { toast.style.display = 'none'; return currentSessionId; }
           if (st.status === 'rejected') throw new Error(`Declined by ${targetDev.name}.`);
           if (st.status === 'cancelled') throw new Error('Transfer cancelled.');
         } catch (err) {
@@ -3139,7 +3033,7 @@ APP_HTML = r"""<!DOCTYPE html>
 
 class HighSpeedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
     request_queue_size = 64
 
     def server_bind(self):
@@ -3189,11 +3083,6 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(file_size))
         self.end_headers()
 
-        if file_size == 0:
-            with offer["lock"]:
-                target_f["status"] = "Done"
-            return
-
         with offer["lock"]:
             target_f["status"] = "Sending"
         target_f["reader_ready"].set()
@@ -3219,6 +3108,11 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     target_f["status"] = "Done"
                     if all(x["status"] in ("Done", "Cancelled") for x in offer["files"]):
                         offer["status"] = "done"
+            else:
+                target_f["cancel_event"].set()
+                self.close_connection = True
+                with offer["lock"]:
+                    target_f["status"] = "Cancelled"
 
     def _serve_relay_zip(self, offer):
         cancel_ev = offer["cancel_event"]
@@ -3595,12 +3489,17 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             else:
                 self.send_error(404)
 
+        elif parsed.path == "/api/device":
+            self._send_json(device_identity())
+
         elif parsed.path == "/network_info":
             self._send_json({"device": DEVICE_NAME, "network": get_connected_network_name(), "ip": get_local_ip()})
 
         elif parsed.path == "/api/devices":
             excl = params.get("exclude", [""])[0]
-            self._send_json({"devices": get_active_devices(exclude_client_id=excl)})
+            devices = get_active_devices(exclude_client_id=excl)
+            self._send_json({"devices": [d for d in devices if d["type"] in ("phone", "web")
+                                         or d["ip"] != self.client_address[0]]})
 
         elif parsed.path == "/approval_status":
             session_id = params.get("session_id", [""])[0]
@@ -3840,9 +3739,8 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
 
             lock = get_file_lock(final_path)
             with lock:
-                if os.path.exists(final_path) and os.path.getsize(final_path) == total and not os.path.exists(get_meta_path(target_dir, safe_rel)):
-                    payload = {"complete": True, "chunks": {}}
-                elif os.path.exists(part_path):
+                # A matching name and byte count do not identify the contents.
+                if os.path.exists(part_path):
                     meta = load_meta(target_dir, safe_rel, total)
                     payload = {"complete": False, "chunks": meta["chunks"]}
                 else:
@@ -3896,7 +3794,6 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             total_bytes = int(data.get("total_bytes", 0))
             sender_name = parse_device_name(self.headers.get("User-Agent", ""), self.client_address[0])
 
-            import queue as pyqueue
             files = []
             for idx, f in enumerate(raw_files):
                 files.append({
@@ -4025,8 +3922,12 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     try:
                         tf["queue"].put(buf, timeout=0.5)
                         break
-                    except Exception:
+                    except pyqueue.Full:
                         continue
+            if remaining or offer["cancel_event"].is_set() or tf["cancel_event"].is_set():
+                self.close_connection = True
+                self._send_text("FILE_CANCELLED", status=410)
+                return
             self._send_text("OK", status=200)
             return
 
@@ -4184,6 +4085,12 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             return
 
         total = int(params.get("total", ["0"])[0])
+        with sessions_guard:
+            approved = transfer_sessions[session_id]["files"]
+            permitted = any(f["name"] == safe_rel and f["size"] == total for f in approved)
+        if not permitted:
+            self.send_error(403, "File was not part of the approved request")
+            return
         target_dir = get_session_dir(session_id)
         final_path = rel_to_os_path(target_dir, safe_rel)
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
@@ -4194,6 +4101,9 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             offset = int(params.get("offset", ["0"])[0])
             content_length = int(self.headers.get("Content-Length", 0))
 
+            if offset < 0 or content_length < 0 or content_length > CHUNK_SIZE or offset + content_length > total:
+                self.send_error(400, "Invalid chunk length")
+                return
             chunk_data = bytearray()
             remaining = content_length
             last_push = 0.0
@@ -4334,9 +4244,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                         f.truncate(total)
                         f.flush()
                         os.fsync(f.fileno())
-                    if os.path.exists(final_path):
-                        os.remove(final_path)
-                    os.rename(part_path, final_path)
+                    os.replace(part_path, final_path)
 
                 meta_path = get_meta_path(target_dir, safe_rel)
                 if os.path.exists(meta_path):
@@ -4399,25 +4307,22 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
 
 # ---- MODERN MODAL WINDOWS ----
 def open_peer_browser(root, peer_name, peer_ip, peer_port):
-    win = ctk.CTkToplevel(root, fg_color=C_BG)
-    win.title(f"Browse {peer_name} ({peer_ip})")
-    win.geometry("680x560")
-    win.minsize(560, 440)
-    apply_window_branding(win)
+    win = ui.dialog(root, f"Browse {peer_name}", 710, 530, apply_window_branding)
+    ui.label(win, f"Browse {short_path(peer_name, 36)}", 22, bold=True).pack(anchor="w", padx=20, pady=(15, 0))
 
     cur_path = ["__DRIVES__"]
     parent_path = [None]
     entries = []
 
-    dest_bar = ctk.CTkFrame(win, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER)
+    dest_bar = ctk.CTkFrame(win, fg_color=ui.CARD, corner_radius=12, border_width=1, border_color=ui.BORDER)
     dest_bar.pack(fill="x", padx=16, pady=(14, 8))
 
     dest_lbl = ctk.CTkLabel(
         dest_bar,
         text=f"Download to:  {short_path(UPLOAD_DIR, 48)}",
         anchor="w",
-        text_color=C_GREEN,
-        font=("Segoe UI", 12, "bold"),
+        text_color=ui.GREEN,
+        font=(ui.FONT, 13, "bold"),
     )
     dest_lbl.pack(side="left", padx=14, pady=9, expand=True, fill="x")
 
@@ -4434,8 +4339,8 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
 
     ctk.CTkButton(
         dest_bar, text="Change Folder", width=112, height=30, corner_radius=8,
-        fg_color=C_CARD_ALT, hover_color=C_HOVER, border_width=1, border_color=C_BORDER,
-        font=("Segoe UI", 11, "bold"), command=change_download_folder,
+        fg_color=ui.SOFT, hover_color=ui.HOVER, border_width=1, border_color=ui.BORDER,
+        font=(ui.FONT, 13, "bold"), command=change_download_folder,
     ).pack(side="right", padx=10, pady=6)
 
     top_bar = ctk.CTkFrame(win, fg_color="transparent")
@@ -4443,20 +4348,20 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
 
     up_btn = ctk.CTkButton(
         top_bar, text="↑ Up", width=64, height=32, corner_radius=8,
-        fg_color=C_CARD, hover_color=C_HOVER, border_width=1, border_color=C_BORDER, font=("Segoe UI", 11, "bold")
+        fg_color=ui.CARD, hover_color=ui.HOVER, border_width=1, border_color=ui.BORDER, font=(ui.FONT, 13, "bold")
     )
     up_btn.pack(side="left", padx=(0, 8))
 
     path_lbl = ctk.CTkLabel(
-        top_bar, text="Loading...", anchor="w", fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=8,
-        padx=12, height=32, text_color=C_SKY, font=("Segoe UI", 11)
+        top_bar, text="Loading...", anchor="w", width=1, fg_color=ui.CARD, corner_radius=10,
+        padx=12, height=32, text_color=ui.BLUE, font=(ui.FONT, 13)
     )
     path_lbl.pack(side="left", expand=True, fill="x")
 
     quick_frame = ctk.CTkFrame(win, fg_color="transparent")
     quick_frame.pack(fill="x", padx=16, pady=(0, 8))
 
-    scroll = ctk.CTkScrollableFrame(win, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=12, border_width=1, border_color=C_BORDER)
+    scroll = ctk.CTkScrollableFrame(win, fg_color=ui.BG, scrollbar_button_color=ui.SOFT, scrollbar_button_hover_color=ui.HOVER, corner_radius=12, border_width=1, border_color=ui.BORDER)
     scroll.pack(fill="both", expand=True, padx=16, pady=(0, 16))
 
     def load_path(target):
@@ -4467,11 +4372,13 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
         def _fetch():
             try:
                 url = f"http://{peer_ip}:{peer_port}/api/browse?" + urllib.parse.urlencode({"path": target})
-                with urllib.request.urlopen(url, timeout=10) as r:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=10) as r:
                     data = json.loads(r.read().decode("utf-8"))
                 win.after(0, lambda: _render(data))
             except Exception as e:
-                win.after(0, lambda: ctk.CTkLabel(scroll, text=f"Error: {e}", text_color=C_RED).pack(pady=24))
+                win.after(0, lambda err=str(e): ctk.CTkLabel(
+                    scroll, text=f"Could not connect to {peer_ip}:{peer_port}\\n{err}",
+                    text_color=ui.RED, wraplength=400).pack(pady=24))
 
         threading.Thread(target=_fetch, daemon=True).start()
 
@@ -4481,7 +4388,7 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
         entries.clear()
         entries.extend(data.get("entries", []))
 
-        path_lbl.configure(text="All Drives" if cur_path[0] == "__DRIVES__" else cur_path[0])
+        path_lbl.configure(text="All drives" if cur_path[0] == "__DRIVES__" else short_path(cur_path[0], 74))
         up_btn.configure(state="normal" if parent_path[0] else "disabled")
 
         for c in quick_frame.winfo_children():
@@ -4489,49 +4396,40 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
         if data.get("allow_all"):
             ctk.CTkButton(
                 quick_frame, text="All Drives", height=28, width=80, corner_radius=14,
-                fg_color=C_CARD, hover_color=C_HOVER, border_width=1, border_color=C_BORDER,
-                font=("Segoe UI", 11), command=lambda: load_path("__DRIVES__")
+                fg_color=ui.CARD, hover_color=ui.HOVER, border_width=1, border_color=ui.BORDER,
+                font=(ui.FONT, 13), command=lambda: load_path("__DRIVES__")
             ).pack(side="left", padx=(0, 6))
         for q in data.get("quick", []):
             ctk.CTkButton(
                 quick_frame, text=q["label"], height=28, width=80, corner_radius=14,
-                fg_color=C_CARD, hover_color=C_HOVER, border_width=1, border_color=C_BORDER,
-                font=("Segoe UI", 11), command=lambda p=q["path"]: load_path(p)
+                fg_color=ui.CARD, hover_color=ui.HOVER, border_width=1, border_color=ui.BORDER,
+                font=(ui.FONT, 13), command=lambda p=q["path"]: load_path(p)
             ).pack(side="left", padx=(0, 6))
 
         for c in scroll.winfo_children():
             c.destroy()
         if not entries:
-            ctk.CTkLabel(scroll, text="Folder is empty.", text_color=C_MUTED).pack(pady=28)
+            ctk.CTkLabel(scroll, text="Folder is empty.", text_color=ui.MUTED).pack(pady=28)
             return
 
         for item in entries[:200]:
-            row = ctk.CTkFrame(scroll, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER)
+            row = ctk.CTkFrame(scroll, fg_color=ui.CARD, corner_radius=10, border_width=1, border_color=ui.BORDER)
             row.pack(fill="x", pady=3, padx=4)
             if item["is_dir"]:
-                lbl = f"📁  {item['name']}   ({item.get('meta', 'Folder')})"
-                ctk.CTkLabel(row, text=lbl, anchor="w", text_color=C_TEXT, font=("Segoe UI", 12, "bold")).pack(
-                    side="left", padx=12, pady=8, expand=True, fill="x"
-                )
-                ctk.CTkButton(
-                    row, text="Open", width=68, height=28, corner_radius=8,
-                    fg_color=C_CARD_ALT, hover_color=C_HOVER, font=("Segoe UI", 11, "bold"),
-                    command=lambda p=item["path"]: load_path(p)
-                ).pack(side="right", padx=8, pady=6)
+                ui.button(row, "Open", lambda p=item["path"]: load_path(p), "folder",
+                          width=94, height=34).pack(side="right", padx=10, pady=8)
             else:
-                lbl = f"{item['name']}   ({format_size(item.get('size', 0))})"
-                ctk.CTkLabel(row, text=lbl, anchor="w", text_color=C_TEXT, font=("Segoe UI", 12)).pack(
-                    side="left", padx=12, pady=8, expand=True, fill="x"
-                )
-                ctk.CTkButton(
-                    row, text="Download", width=88, height=28, corner_radius=8,
-                    fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, font=("Segoe UI", 11, "bold"),
-                    command=lambda it=item: threading.Thread(
-                        target=download_from_peer_thread,
-                        args=(peer_ip, peer_port, it["path"], it["name"], it.get("size", 0), UPLOAD_DIR),
-                        daemon=True,
-                    ).start(),
-                ).pack(side="right", padx=8, pady=6)
+                ui.button(row, "Download", lambda it=item: threading.Thread(
+                    target=download_from_peer_thread,
+                    args=(peer_ip, peer_port, it["path"], it["name"], it.get("size", 0), UPLOAD_DIR),
+                    daemon=True).start(), "down", "primary", 118, 34).pack(side="right", padx=10, pady=8)
+            ui.label(row, "", image=ui.image("folder" if item["is_dir"] else "file", 20, ui.BLUE)).pack(
+                side="left", padx=12)
+            info = ui.frame(row)
+            info.pack(side="left", fill="x", expand=True)
+            ui.label(info, short_path(item["name"], 55), 14, bold=True).pack(anchor="w")
+            meta = item.get("meta", "Folder") if item["is_dir"] else format_size(item.get("size", 0))
+            ui.label(info, meta, 12, ui.MUTED).pack(anchor="w")
 
     def on_win_close():
         try:
@@ -4541,51 +4439,11 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
         win.destroy()
 
     win.protocol("WM_DELETE_WINDOW", on_win_close)
+    win.bind("<Escape>", lambda _: on_win_close())
     up_btn.configure(command=lambda: load_path(parent_path[0]) if parent_path[0] else None)
     load_path("__DRIVES__")
 
 
-def open_push_qr_modal(root, offer_id, file_count):
-    modal = ctk.CTkToplevel(root, fg_color=C_BG)
-    modal.title("Send to Phone")
-    modal.geometry("400x410")
-    modal.minsize(380, 390)
-    modal.attributes("-topmost", True)
-    apply_window_branding(modal)
-
-    target_url = f"http://{get_local_ip()}:{PORT}/?push={offer_id}"
-
-    btn_r = ctk.CTkFrame(modal, fg_color="transparent")
-    btn_r.pack(side="bottom", pady=(8, 18))
-
-    def copy_link():
-        root.clipboard_clear()
-        root.clipboard_append(target_url)
-        copy_b.configure(text="Copied!")
-
-    copy_b = ctk.CTkButton(btn_r, text="Copy Link", width=114, height=34, corner_radius=8, fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, command=copy_link)
-    copy_b.pack(side="left", padx=6)
-    ctk.CTkButton(
-        btn_r, text="Close", width=96, height=34, corner_radius=8,
-        fg_color=C_CARD, hover_color=C_HOVER, border_width=1, border_color=C_BORDER, command=modal.destroy
-    ).pack(side="right", padx=6)
-
-    ctk.CTkLabel(modal, text=f"Scan to Receive {file_count} File(s)", text_color=C_TEXT, font=("Segoe UI", 16, "bold")).pack(pady=(18, 4))
-    ctk.CTkLabel(modal, text=target_url, text_color=C_SKY, font=("Segoe UI", 11)).pack(pady=(0, 12))
-
-    if HAS_QR:
-        qr_holder = ctk.CTkFrame(modal, fg_color="#ffffff", corner_radius=14)
-        qr_holder.pack(pady=4)
-        qr = qrcode.QRCode(box_size=6, border=2)
-        qr.add_data(target_url)
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="#09090b", back_color="#ffffff").resize((190, 190))
-        ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(190, 190))
-        lbl = ctk.CTkLabel(qr_holder, image=ctk_img, text="")
-        lbl.image = ctk_img
-        lbl.pack(padx=8, pady=8)
-
-    return modal
 def start_http_server():
     global PORT
     for candidate in range(8000, 8020):
@@ -4599,18 +4457,16 @@ def start_http_server():
     raise RuntimeError("Ports 8000–8019 are all in use.")
 # ---- SLEEK MODERN DESKTOP GUI (WINDOWS & LINUX) ----
 def launch_gui():
-    global ALLOW_ALL_DRIVES, approval_prompt_callback
+    global transfer_feed, approval_prompt_callback
 
     set_windows_app_id()
     os.makedirs(UPLOAD_DIR, exist_ok=True)
-    start_network_monitor()
-    start_http_server()
-    start_discovery_service()
-
     if not HAS_CTK:
         messagebox.showerror("Missing Package", "customtkinter is not bundled properly.")
         return
 
+    start_network_monitor()
+    server = start_http_server()
     ctk.set_appearance_mode("dark")
     use_tk_dnd = False
     if HAS_TK_DND and platform.system() != "Windows":
@@ -4619,166 +4475,38 @@ def launch_gui():
                 def __init__(self, *args, **kwargs):
                     super().__init__(*args, **kwargs)
                     self.TkdndVersion = TkinterDnD._require(self)
-            root = DnDCTk(fg_color=C_BG)
+            root = DnDCTk(fg_color=ui.BG)
             use_tk_dnd = True
         except Exception:
-            root = ctk.CTk(fg_color=C_BG)
+            root = ctk.CTk(fg_color=ui.BG)
     else:
-        root = ctk.CTk(fg_color=C_BG)
+        root = ctk.CTk(fg_color=ui.BG)
 
     root.title("PC Drop")
-    root.geometry("900x620")
-    root.minsize(800, 560)
+    # Leave the title bar and transfer controls clear of the taskbar.
+    scale = ctk.ScalingTracker.get_window_scaling(root)
+    left = top = 0
+    screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+    if platform.system() == "Windows":
+        area = ctypes.wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(area), 0):
+            left, top = area.left, area.top
+            screen_w, screen_h = area.right - left, area.bottom - top
+    else:
+        screen_h -= 48
+    available = screen_h / scale - 46
+    fit = min(1.0, available / 680, (screen_w - 40) / scale / 880)
+    if fit < 1:
+        ctk.set_widget_scaling(fit)
+        ctk.set_window_scaling(fit)
+    width = min(1040, int((screen_w - 40) / scale / fit))
+    height = min(758, round(available / fit))
+    x = left + max(0, round((screen_w - width * scale * fit) / 2))
+    y = top + max(0, round((screen_h - (height * fit + 34) * scale) / 2))
+    root.geometry(f"{width}x{height}+{x}+{y}")
+    root.minsize(840, 650)
     apply_window_branding(root)
-
-    url = f"http://{get_local_ip()}:{PORT}/"
-    net_name = get_connected_network_name()
-
-    root.grid_columnconfigure(0, weight=0, minsize=220)
-    root.grid_columnconfigure(1, weight=1)
-    root.grid_rowconfigure(0, weight=1)
-
-    # ================= LEFT SIDEBAR =================
-    sidebar = ctk.CTkFrame(root, width=220, corner_radius=0, fg_color=C_SIDEBAR, border_width=0)
-    sidebar.grid(row=0, column=0, sticky="nsew")
-    sidebar.grid_propagate(False)
-
-    ctk.CTkFrame(sidebar, width=1, fg_color=C_BORDER, corner_radius=0).place(relx=1.0, rely=0, relheight=1.0, anchor="ne")
-
-    brand_box = ctk.CTkFrame(sidebar, fg_color="transparent")
-    brand_box.pack(fill="x", padx=20, pady=(24, 22))
-
-    ico_path = get_icon_path()
-    logo_done = False
-    if ico_path and HAS_QR:
-        try:
-            im = Image.open(ico_path).convert("RGBA").resize((38, 38), Image.Resampling.LANCZOS)
-            logo_ctk = ctk.CTkImage(light_image=im, dark_image=im, size=(38, 38))
-            logo_lbl = ctk.CTkLabel(brand_box, image=logo_ctk, text="")
-            logo_lbl.image = logo_ctk
-            logo_lbl.pack(side="left", padx=(0, 10))
-            logo_done = True
-        except Exception:
-            pass
-    if not logo_done:
-        ctk.CTkLabel(
-            brand_box, text="Pd", width=38, height=38, corner_radius=10,
-            fg_color=C_ACCENT, text_color="#ffffff", font=("Segoe UI", 16, "bold")
-        ).pack(side="left", padx=(0, 10))
-
-    brand_txt = ctk.CTkFrame(brand_box, fg_color="transparent")
-    brand_txt.pack(side="left", fill="x")
-    ctk.CTkLabel(brand_txt, text="PC Drop", anchor="w", text_color=C_TEXT, font=("Segoe UI", 17, "bold")).pack(anchor="w")
-    ctk.CTkLabel(brand_txt, text=DEVICE_NAME, anchor="w", text_color=C_MUTED, font=("Segoe UI", 11)).pack(anchor="w")
-
-    nav_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
-    nav_frame.pack(fill="x", padx=14)
-
-    def switch_view(view_name):
-        if view_name == "receive":
-            send_view.pack_forget()
-            recv_view.pack(fill="both", expand=True)
-            nav_recv_btn.configure(fg_color=C_CARD_ALT, text_color=C_TEXT)
-            nav_send_btn.configure(fg_color="transparent", text_color=C_MUTED)
-        else:
-            recv_view.pack_forget()
-            send_view.pack(fill="both", expand=True)
-            nav_send_btn.configure(fg_color=C_CARD_ALT, text_color=C_TEXT)
-            nav_recv_btn.configure(fg_color="transparent", text_color=C_MUTED)
-
-    nav_recv_btn = ctk.CTkButton(
-        nav_frame, text="↓   Receive", anchor="w", height=42, corner_radius=10,
-        fg_color=C_CARD_ALT, hover_color=C_HOVER, text_color=C_TEXT,
-        font=("Segoe UI", 13, "bold"), command=lambda: switch_view("receive"),
-    )
-    nav_recv_btn.pack(fill="x", pady=(0, 6))
-
-    nav_send_btn = ctk.CTkButton(
-        nav_frame, text="↑   Send", anchor="w", height=42, corner_radius=10,
-        fg_color="transparent", hover_color=C_HOVER, text_color=C_MUTED,
-        font=("Segoe UI", 13, "bold"), command=lambda: switch_view("send"),
-    )
-    nav_send_btn.pack(fill="x")
-
-    net_card = ctk.CTkFrame(sidebar, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER)
-    net_card.pack(side="bottom", fill="x", padx=14, pady=16)
-
-    net_top = ctk.CTkFrame(net_card, fg_color="transparent")
-    net_top.pack(fill="x", padx=12, pady=(10, 2))
-    ctk.CTkLabel(net_top, text="●", text_color=C_GREEN, font=("Segoe UI", 11)).pack(side="left", padx=(0, 6))
-    net_name_lbl = ctk.CTkLabel(net_top, text=short_path(net_name, 20), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold"))
-    net_name_lbl.pack(side="left", fill="x", expand=True)
-
-    ip_lbl = ctk.CTkLabel(net_card, text=f"{get_local_ip()}:{PORT}", anchor="w", text_color=C_SKY, font=("Segoe UI", 11))
-    ip_lbl.pack(fill="x", padx=12, pady=(0, 8))
-
-    def copy_local_url():
-        u = f"http://{get_local_ip()}:{PORT}/"
-        root.clipboard_clear()
-        root.clipboard_append(u)
-        copy_ip_btn.configure(text="Copied Link!")
-        root.after(1600, lambda: copy_ip_btn.configure(text="Copy Address"))
-
-    copy_ip_btn = ctk.CTkButton(
-        net_card, text="Copy Address", height=28, corner_radius=7,
-        fg_color=C_CARD_ALT, hover_color=C_HOVER, text_color=C_TEXT,
-        font=("Segoe UI", 11), command=copy_local_url,
-    )
-    copy_ip_btn.pack(fill="x", padx=10, pady=(0, 10))
-
-    # ================= RIGHT WORKSPACE =================
-    workspace = ctk.CTkFrame(root, fg_color=C_BG, corner_radius=0)
-    workspace.grid(row=0, column=1, sticky="nsew")
-
-    content_area = ctk.CTkFrame(workspace, fg_color="transparent")
-    content_area.pack(fill="both", expand=True, padx=24, pady=(20, 12))
-
-    # ----------------- RECEIVE VIEW -----------------
-    recv_view = ctk.CTkFrame(content_area, fg_color="transparent")
-    recv_view.pack(fill="both", expand=True)
-
-    ctk.CTkLabel(recv_view, text="Receive Files", anchor="w", text_color=C_TEXT, font=("Segoe UI", 22, "bold")).pack(anchor="w")
-    ctk.CTkLabel(
-        recv_view,
-        text="Scan the QR code on iPhone/Android or send files & folders from another PC.",
-        anchor="w",
-        text_color=C_MUTED,
-        font=("Segoe UI", 12),
-    ).pack(anchor="w", pady=(2, 14))
-
-    hero = ctk.CTkFrame(recv_view, fg_color=C_CARD, corner_radius=16, border_width=1, border_color=C_BORDER)
-    hero.pack(fill="x", pady=(0, 12))
-
-    qr_frame = ctk.CTkFrame(hero, fg_color="#ffffff", corner_radius=12)
-    qr_frame.pack(side="left", padx=18, pady=18)
-    qr_lbl = ctk.CTkLabel(qr_frame, text="")
-    qr_lbl.pack(padx=8, pady=8)
-
-    def update_qr(target_url):
-        if not HAS_QR:
-            return
-        qr = qrcode.QRCode(box_size=6, border=1)
-        qr.add_data(target_url)
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="#09090b", back_color="#ffffff").resize((148, 148))
-        ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(148, 148))
-        qr_lbl.configure(image=ctk_img)
-        qr_lbl.image = ctk_img
-
-    update_qr(url)
-
-    hero_info = ctk.CTkFrame(hero, fg_color="transparent")
-    hero_info.pack(side="left", fill="both", expand=True, padx=(4, 18), pady=18)
-
-    ctk.CTkLabel(hero_info, text="PHONE CONNECTION LINK", anchor="w", text_color=C_DIM, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    url_lbl = ctk.CTkLabel(hero_info, text=url, anchor="w", text_color=C_SKY, font=("Segoe UI", 16, "bold"))
-    url_lbl.pack(anchor="w", pady=(2, 12))
-
-    ctk.CTkLabel(hero_info, text="SAVE / DOWNLOAD LOCATION", anchor="w", text_color=C_DIM, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    folder_lbl = ctk.CTkLabel(hero_info, text=short_path(UPLOAD_DIR, 44), anchor="w", text_color=C_TEXT, font=("Segoe UI", 12))
-    folder_lbl.pack(anchor="w", pady=(2, 12))
-
-    folder_change_listeners.append(lambda new_dir: folder_lbl.configure(text=short_path(new_dir, 44)))
+    selected = []
 
     def open_folder():
         os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -4787,546 +4515,345 @@ def launch_gui():
         else:
             subprocess.Popen(["open" if platform.system() == "Darwin" else "xdg-open", UPLOAD_DIR])
 
-    def change_folder():
-        chosen = filedialog.askdirectory(initialdir=UPLOAD_DIR, title="Choose Save / Download Folder")
-        if chosen:
-            set_default_save_dir(chosen)
+    def settings():
+        win = ui.dialog(root, "Settings", 500, 355, apply_window_branding, modal=True)
+        ui.label(win, "Settings", 22, bold=True).pack(anchor="w", padx=22, pady=(18, 15))
+        save = ui.frame(win, ui.CARD, 16, True)
+        save.pack(fill="x", padx=20)
+        ui.label(save, "Save folder", 15, bold=True).pack(anchor="w", padx=16, pady=(14, 3))
+        location = ui.label(save, short_path(UPLOAD_DIR, 52), 13, ui.MUTED)
+        location.pack(anchor="w", padx=16)
 
-    folder_btns = ctk.CTkFrame(hero_info, fg_color="transparent")
-    folder_btns.pack(anchor="w")
-    ctk.CTkButton(
-        folder_btns, text="Open Folder", width=116, height=34, corner_radius=9,
-        fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, font=("Segoe UI", 12, "bold"), command=open_folder
-    ).pack(side="left", padx=(0, 8))
-    ctk.CTkButton(
-        folder_btns, text="Change Folder", width=120, height=34, corner_radius=9,
-        fg_color=C_CARD_ALT, hover_color=C_HOVER, border_width=1, border_color=C_BORDER,
-        font=("Segoe UI", 12, "bold"), command=change_folder
-    ).pack(side="left")
+        def change_folder():
+            chosen = filedialog.askdirectory(parent=win, initialdir=UPLOAD_DIR, title="Choose save folder")
+            if chosen and set_default_save_dir(chosen):
+                location.configure(text=short_path(UPLOAD_DIR, 52))
 
-    opt_card = ctk.CTkFrame(recv_view, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
-    opt_card.pack(fill="x")
+        ui.button(save, "Change folder", change_folder, "folder", width=152, height=34).pack(
+            anchor="w", padx=16, pady=(12, 14))
+        scope = ui.frame(win, ui.CARD, 16, True)
+        scope.pack(fill="x", padx=20, pady=12)
+        browse = tk.BooleanVar(master=win, value=ALLOW_ALL_DRIVES)
 
-    opt_left = ctk.CTkFrame(opt_card, fg_color="transparent")
-    opt_left.pack(side="left", padx=18, pady=12, expand=True, fill="x")
-    ctk.CTkLabel(opt_left, text="Allow Browsing All PC Drives", anchor="w", text_color=C_TEXT, font=("Segoe UI", 13, "bold")).pack(anchor="w")
-    drives_desc = (
-        "Let connected devices browse C:\\, D:\\, E:\\, Desktop & Downloads."
-        if platform.system() == "Windows"
-        else "Let connected devices browse /, mounted drives, Desktop & Downloads."
-    )
-    ctk.CTkLabel(opt_left, text=drives_desc, anchor="w", text_color=C_MUTED, font=("Segoe UI", 11)).pack(anchor="w")
+        def toggle():
+            global ALLOW_ALL_DRIVES
+            ALLOW_ALL_DRIVES = browse.get()
 
-    browse_var = ctk.BooleanVar(value=ALLOW_ALL_DRIVES)
+        ctk.CTkSwitch(scope, text="", variable=browse, command=toggle, width=48,
+                      progress_color=ui.PRIMARY, button_color=ui.INK).pack(side="right", padx=14)
+        ui.label(scope, "Allow browsing all drives", 15, bold=True).pack(anchor="w", padx=16, pady=(14, 5))
+        ui.label(scope, "When off, nearby devices can only browse and download from your save folder.",
+                 13, ui.MUTED, wraplength=330, justify="left").pack(anchor="w", padx=16, pady=(0, 14))
 
-    def toggle_browse_scope():
-        global ALLOW_ALL_DRIVES
-        ALLOW_ALL_DRIVES = bool(browse_var.get())
+    def help_window():
+        win = ui.dialog(root, "Help", 490, 406, apply_window_branding, modal=True)
+        ui.label(win, "How to share files", 22, bold=True).pack(anchor="w", padx=22, pady=(18, 12))
+        for icon, title, body in [
+            ("send", "Send to a nearby device", "Open PC Drop on both devices on the same Wi-Fi. Add files, choose Send and accept on the receiver."),
+            ("qr", "Connect through a browser", "Scan QR & link to send files to this PC. Use Send via QR to share the files you selected."),
+            ("folder", "Receive and browse", "Keep this window open to accept transfers. Anyone on your network can browse the save folder. Use a trusted network."),
+            ("link", "Device missing?", "Try Connect by IP with the address on the other screen. Check the firewall and guest Wi-Fi settings."),
+        ]:
+            line = ui.frame(win)
+            line.pack(fill="x", padx=22, pady=8)
+            ui.tile(line, icon).pack(side="left", padx=(0, 14))
+            ui.label(line, title, 15, bold=True).pack(anchor="w")
+            ui.label(line, body, 13, ui.MUTED, wraplength=372, justify="left").pack(anchor="w", pady=(3, 0))
 
-    ctk.CTkSwitch(
-        opt_card, text="", variable=browse_var, command=toggle_browse_scope,
-        progress_color=C_ACCENT, button_color="#ffffff", width=46
-    ).pack(side="right", padx=18)
+    def local_link():
+        return f"http://{get_local_ip()}:{PORT}/"
 
-    # ----------------- SEND VIEW (WITH DRAG & DROP + FOLDER SUPPORT) -----------------
-    send_view = ctk.CTkFrame(content_area, fg_color="transparent")
+    def copy_address():
+        if get_local_ip():
+            root.clipboard_clear()
+            root.clipboard_append(local_link())
+            banner.copy.configure(text="Copied", image=ui.image("check", 17, ui.GREEN))
+            root.after(1600, lambda: banner.copy.configure(text="Copy address", image=ui.image("copy", 17, ui.INK)))
 
-    send_head = ctk.CTkFrame(send_view, fg_color="transparent")
-    send_head.pack(fill="x", pady=(0, 12))
+    def show_qr():
+        if get_local_ip():
+            ui.qr_dialog(root, local_link(), apply_window_branding)
 
-    head_left = ctk.CTkFrame(send_head, fg_color="transparent")
-    head_left.pack(side="left")
-    ctk.CTkLabel(head_left, text="Send Files & Folders", anchor="w", text_color=C_TEXT, font=("Segoe UI", 22, "bold")).pack(anchor="w")
-    ctk.CTkLabel(
-        head_left, text="Drag & drop files or whole folders below, then send to any PC or phone.",
-        anchor="w", text_color=C_MUTED, font=("Segoe UI", 12)
-    ).pack(anchor="w")
+    page = ui.frame(root)
+    page.pack(fill="both", expand=True, padx=28, pady=(0, 20))
+    header = ui.frame(page)
+    header.pack(fill="x", pady=(15, 14))
+    ui.label(header, "", image=ui.image("logo", 38)).pack(side="left", padx=(0, 11))
+    ui.label(header, "PC Drop", 24, bold=True).pack(side="left")
+    ui.button(header, "", settings, "settings", "round", 40, 40).pack(side="right")
+    ui.button(header, "", help_window, "help", "round", 40, 40).pack(side="right", padx=(0, 9))
+    tk.Frame(header, bg=ui.BORDER, width=1, height=24).pack(side="right", padx=18)
+    network_label = ui.label(header, "", 14, ui.MUTED, image=ui.image("wifi", 19, ui.BLUE),
+                             compound="left")
+    network_label.pack(side="right")
+    banner = ui.Banner(page, short_path(DEVICE_NAME, 25), show_qr, copy_address, 186)
+    banner.pack(fill="x")
 
-    selected_send_paths = []
+    footer = ui.frame(page)
+    footer.pack(side="bottom", fill="x")
+    transfers = ui.Transfers(root, footer, UPLOAD_DIR, open_folder, apply_window_branding, short_path, format_size)
+    folder_change_listeners.append(transfers.set_folder)
+    transfer_feed = transfers
 
-    def add_paths_to_selection(paths):
-        added = False
-        for p in paths:
-            if p and os.path.exists(p):
-                norm = os.path.abspath(p)
-                if norm not in selected_send_paths:
-                    selected_send_paths.append(norm)
-                    added = True
-        if added:
-            switch_view("send")
-            render_selected_files()
+    body = ui.frame(page)
+    body.pack(fill="both", expand=True, pady=(17, 0))
+    body.columnconfigure(0, weight=46, uniform="panels")
+    body.columnconfigure(1, weight=54, uniform="panels")
+    body.rowconfigure(1, weight=1)
 
-    def send_via_qr_to_phone():
-        if not selected_send_paths:
-            pick_native_files()
-            if not selected_send_paths:
-                return
-        qr_modal_ref = [None]
+    def select_paths(paths):
+        for path in paths:
+            if path and os.path.exists(path):
+                path = os.path.abspath(path)
+                if path not in selected:
+                    selected.append(path)
+        render_files()
 
-        def _auto_close_qr():
-            def _close():
-                m = qr_modal_ref[0]
-                if m and m.winfo_exists():
-                    m.destroy()
-            root.after(0, _close)
+    def pick_files():
+        paths = filedialog.askopenfilenames(parent=root, title="Select files to send")
+        if paths:
+            select_paths(paths)
 
-        offer_id = create_phone_push_offer(
-            list(selected_send_paths),
-            target_client_id=None,
-            target_name="Phone (QR)",
-            on_accepted_cb=_auto_close_qr,
-        )
-        if offer_id:
-            expanded_cnt = len(expand_paths_to_entries(selected_send_paths))
-            qr_modal_ref[0] = open_push_qr_modal(root, offer_id, expanded_cnt)
-            clear_native_files()
+    def pick_folder():
+        folder = filedialog.askdirectory(parent=root, title="Select a folder to send")
+        if folder:
+            select_paths([folder])
 
-    ctk.CTkButton(
-        send_head, text="📱  Send via QR", width=134, height=36, corner_radius=10,
-        fg_color=C_GREEN, hover_color=C_GREEN_HOV, font=("Segoe UI", 12, "bold"),
-        command=send_via_qr_to_phone,
-    ).pack(side="right", pady=6)
+    def remove_files(paths):
+        selected[:] = [path for path in selected if path not in paths]
+        render_files()
 
-    send_grid = ctk.CTkFrame(send_view, fg_color="transparent")
-    send_grid.pack(fill="both", expand=True)
-    send_grid.grid_columnconfigure(0, weight=1, uniform="col")
-    send_grid.grid_columnconfigure(1, weight=1, uniform="col")
-    send_grid.grid_rowconfigure(0, weight=1)
+    def send_via_qr():
+        if not get_local_ip():
+            messagebox.showinfo("PC Drop", "Join Wi-Fi or a hotspot first.", parent=root)
+            return
+        if not selected:
+            pick_files()
+        if not selected:
+            return
+        modal = None
 
-    files_card = ctk.CTkFrame(send_grid, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
-    files_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        def close_qr():
+            if modal and modal.winfo_exists():
+                modal.destroy()
 
-    fc_top = ctk.CTkFrame(files_card, fg_color="transparent")
-    fc_top.pack(fill="x", padx=14, pady=(12, 8))
+        offer = create_phone_push_offer(list(selected), target_name="Phone (QR)",
+                                        on_accepted_cb=lambda: root.after(0, close_qr))
+        if offer:
+            count = len(outgoing_pushes[offer]["files"])
+            modal = ui.qr_dialog(root, local_link() + "?push=" + offer, apply_window_branding, count)
+            remove_files(list(selected))
+        else:
+            messagebox.showinfo("PC Drop", "Choose a folder containing at least one file.", parent=root)
 
-    selected_header = ctk.CTkLabel(fc_top, text="Selection (0)", anchor="w", text_color=C_TEXT, font=("Segoe UI", 13, "bold"))
+    file_head = ui.frame(body)
+    file_head.grid(row=0, column=0, sticky="ew", padx=(0, 10), pady=(0, 10))
+    ui.label(file_head, "Send files", 19, bold=True).pack(side="left")
+    ui.button(file_head, "Send via QR", send_via_qr, "qr", "text", 122, 32).pack(side="right")
+    files = ui.frame(body, ui.CARD, 19, True, height=1)
+    files.grid(row=1, column=0, sticky="nsew", padx=(0, 10))
+    files.pack_propagate(False)
+    actions = ui.frame(files)
+    actions.pack(side="bottom", fill="x", padx=17, pady=(12, 16))
+    ui.button(actions, "Add files", pick_files, "plus", "primary", 124, 40, 14).pack(
+        side="left", fill="x", expand=True, padx=(0, 5))
+    ui.button(actions, "Add folder", pick_folder, "folder", "soft", 124, 40, 14).pack(
+        side="right", fill="x", expand=True, padx=(5, 0))
+
+    empty = ui.frame(files, ui.CARD)
+    zone = ui.DropZone(empty, pick_files)
+    zone.place(relwidth=1, relheight=1)
+    prompt = ui.frame(empty, ui.CARD)
+    prompt.place(relx=.5, rely=.5, anchor="center")
+    art = ui.label(prompt, "", image=ui.image("files", (104, 74)))
+    art.pack(pady=(0, 5))
+    ui.label(prompt, "Drop files or folders here", 16, bold=True).pack()
+    ui.label(prompt, "Or choose what to send below", 13, ui.MUTED).pack(pady=(4, 0))
+    for child in [prompt] + prompt.winfo_children():
+        child.bind("<Button-1>", lambda _: pick_files())
+        child.configure(cursor="hand2")
+
+    selection = ui.frame(files, ui.CARD)
+    info = ui.frame(selection)
+    info.pack(fill="x", padx=8, pady=(0, 2))
+    ui.button(info, "Clear", lambda: remove_files(list(selected)), style="text", width=62, height=30).pack(side="right")
+    selected_header = ui.label(info, "", 13, ui.MUTED, True)
     selected_header.pack(side="left")
+    chosen = ui.scroll(selection, height=1)
+    chosen.pack(fill="both", expand=True, padx=(6, 0))
 
-    def clear_native_files():
-        selected_send_paths.clear()
-        render_selected_files()
+    def render_files():
+        for child in chosen.winfo_children():
+            child.destroy()
+        if not selected:
+            selection.pack_forget()
+            empty.pack(fill="both", expand=True, padx=16, pady=(16, 0))
+            return
+        empty.pack_forget()
+        selection.pack(fill="both", expand=True, padx=8, pady=(7, 0))
+        entries = expand_paths_to_entries(selected)
+        size = format_size(sum(f["size"] for f in entries))
+        selected_header.configure(text=f"{len(entries)} {'file' if len(entries) == 1 else 'files'}   ·   {size}")
+        for path in selected:
+            row = ui.frame(chosen, ui.SOFT, 11)
+            row.pack(fill="x", pady=2)
+            icon = "folder" if os.path.isdir(path) else "file"
+            ui.label(row, "", image=ui.image(icon, 19, ui.BLUE)).pack(side="left", padx=(13, 10), pady=8)
+            ui.button(row, "", lambda p=path: remove_files([p]), "close", "soft", 32, 30).pack(side="right", padx=5)
+            ui.label(row, short_path(os.path.basename(path) or path, 34), 13, bold=True).pack(side="left")
 
-    def pick_native_files():
-        chosen = filedialog.askopenfilenames(title="Select Files to Send")
-        if chosen:
-            add_paths_to_selection(chosen)
-
-    def pick_native_folder():
-        chosen = filedialog.askdirectory(title="Select Folder to Send")
-        if chosen:
-            add_paths_to_selection([chosen])
-
-    ctk.CTkButton(
-        fc_top, text="+ Folder", width=70, height=28, corner_radius=8,
-        fg_color=C_CARD_ALT, hover_color=C_HOVER, border_width=1, border_color=C_BORDER,
-        font=("Segoe UI", 11, "bold"), command=pick_native_folder
-    ).pack(side="right", padx=(4, 0))
-    ctk.CTkButton(
-        fc_top, text="+ Files", width=62, height=28, corner_radius=8,
-        fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, font=("Segoe UI", 11, "bold"), command=pick_native_files
-    ).pack(side="right")
-    ctk.CTkButton(
-        fc_top, text="Clear", width=46, height=28, corner_radius=8,
-        fg_color="transparent", hover_color=C_HOVER, text_color=C_MUTED, font=("Segoe UI", 11), command=clear_native_files
-    ).pack(side="right", padx=(0, 4))
-
-    selected_scroll = ctk.CTkScrollableFrame(files_card, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=10)
-    selected_scroll.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-
-    # Hook native Windows drag-and-drop or Linux tkinterdnd2
+    render_files()
     if platform.system() == "Windows":
-        enable_native_windows_drop(root, add_paths_to_selection)
+        enable_native_windows_drop(root, select_paths)
     elif use_tk_dnd:
-        try:
-            root.drop_target_register(DND_FILES)
-            root.dnd_bind("<<Drop>>", lambda e: add_paths_to_selection(root.tk.splitlist(e.data)))
-        except Exception:
-            pass
+        root.drop_target_register(DND_FILES)
+        root.dnd_bind("<<Drop>>", lambda e: select_paths(root.tk.splitlist(e.data)))
 
-    def render_selected_files():
-        for c in selected_scroll.winfo_children():
-            c.destroy()
-        if not selected_send_paths:
-            selected_header.configure(text="Selection (0)", text_color=C_TEXT)
-            ctk.CTkLabel(
-                selected_scroll,
-                text="Drag & drop files or folders here\nor click '+ Files' / '+ Folder'.",
-                text_color=C_DIM,
-                font=("Segoe UI", 12),
-            ).pack(pady=50)
+    def send_to(device):
+        if not selected:
+            pick_files()
+        if not selected:
+            return
+        paths = list(selected)
+        if device["type"] in ("phone", "web"):
+            if create_phone_push_offer(paths, target_client_id=device["id"], target_name=device["name"]):
+                remove_files(paths)
+            else:
+                messagebox.showinfo("PC Drop", "Choose at least one available file.", parent=root)
             return
 
-        expanded = expand_paths_to_entries(selected_send_paths)
-        tot = sum(e["size"] for e in expanded)
-        selected_header.configure(text=f"Selection ({len(expanded)} file(s) • {format_size(tot)})", text_color=C_SKY)
-        for p in list(selected_send_paths):
-            is_dir = os.path.isdir(p)
-            if is_dir:
-                sub_entries = expand_paths_to_entries([p])
-                sz_txt = f"Folder • {len(sub_entries)} file(s) ({format_size(sum(x['size'] for x in sub_entries))})"
-                icon_prefix = "📁 "
+        def done(ok, message):
+            if ok:
+                root.after(0, lambda: remove_files(paths))
             else:
-                sz = os.path.getsize(p) if os.path.isfile(p) else 0
-                sz_txt = format_size(sz)
-                icon_prefix = ""
+                root.after(0, lambda: messagebox.showwarning("PC Drop", message, parent=root))
 
-            row = ctk.CTkFrame(selected_scroll, fg_color=C_CARD, corner_radius=8, border_width=1, border_color=C_BORDER)
-            row.pack(fill="x", pady=3, padx=2)
+        threading.Thread(target=send_files_to_peer_thread, daemon=True,
+                         args=(device["ip"], device["port"], device["name"], paths, done)).start()
 
-            info_f = ctk.CTkFrame(row, fg_color="transparent")
-            info_f.pack(side="left", padx=10, pady=6, expand=True, fill="x")
-            ctk.CTkLabel(
-                info_f,
-                text=f"{icon_prefix}{short_path(os.path.basename(p), 26)}",
-                anchor="w",
-                text_color=C_SKY if is_dir else C_TEXT,
-                font=("Segoe UI", 11, "bold"),
-            ).pack(anchor="w")
-            ctk.CTkLabel(info_f, text=sz_txt, anchor="w", text_color=C_MUTED, font=("Segoe UI", 10)).pack(anchor="w")
-
-            ctk.CTkButton(
-                row, text="✕", width=28, height=28, corner_radius=7,
-                fg_color="transparent", hover_color=C_RED_HOV, text_color=C_MUTED,
-                font=("Segoe UI", 12),
-                command=lambda path=p: (selected_send_paths.remove(path), render_selected_files()),
-            ).pack(side="right", padx=6)
-
-    render_selected_files()
-
-    dev_card = ctk.CTkFrame(send_grid, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
-    dev_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-
-    dc_top = ctk.CTkFrame(dev_card, fg_color="transparent")
-    dc_top.pack(fill="x", padx=14, pady=(12, 8))
-    ctk.CTkLabel(dc_top, text="Nearby Devices", anchor="w", text_color=C_TEXT, font=("Segoe UI", 13, "bold")).pack(side="left")
-    ctk.CTkLabel(dc_top, text="Auto-scanning", text_color=C_GREEN, font=("Segoe UI", 10, "bold")).pack(side="right")
-
-    peers_scroll = ctk.CTkScrollableFrame(dev_card, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=10)
-    peers_scroll.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-
-    def trigger_send_to_device(dev):
-        if not selected_send_paths:
-            pick_native_files()
-            if not selected_send_paths:
-                return
-        paths_copy = list(selected_send_paths)
-
-        if dev["type"] in ("phone", "web"):
-            create_phone_push_offer(paths_copy, target_client_id=dev["id"], target_name=dev["name"])
-            clear_native_files()
+    def browse(device):
+        if device["type"] == "android":
+            webbrowser.open(f"http://{device['ip']}:{device['port']}/")
         else:
-            def _done(ok, msg):
-                if ok:
-                    root.after(0, clear_native_files)
-                else:
-                    root.after(0, lambda: messagebox.showwarning("PC Drop", msg))
+            open_peer_browser(root, device["name"], device["ip"], device["port"])
 
-            threading.Thread(
-                target=send_files_to_peer_thread,
-                args=(dev["ip"], dev["port"], dev["name"], paths_copy, _done),
-                daemon=True,
-            ).start()
+    def connect():
+        win = ui.dialog(root, "Connect by IP", 440, 252, apply_window_branding, modal=True)
+        ui.label(win, "Connect by IP", 21, bold=True).pack(anchor="w", padx=22, pady=(20, 6))
+        ui.label(win, "Enter the address shown on the other device.", 14, ui.MUTED).pack(anchor="w", padx=22)
+        entry = ctk.CTkEntry(win, fg_color=ui.CARD, border_color=ui.SOFT, text_color=ui.INK,
+                             placeholder_text="192.168.1.5:8000", height=44, corner_radius=12, font=(ui.FONT, 15))
+        entry.pack(fill="x", padx=22, pady=(16, 4))
+        error = ui.label(win, "", 13, ui.RED, height=20)
+        error.pack(anchor="w", padx=22)
 
-    manual_row = ctk.CTkFrame(dev_card, fg_color="transparent")
-    manual_row.pack(fill="x", padx=12, pady=(0, 12))
-
-    manual_ip_entry = ctk.CTkEntry(
-        manual_row, placeholder_text="Direct PC IP...", height=32, corner_radius=8,
-        fg_color=C_SIDEBAR, border_color=C_BORDER, font=("Segoe UI", 11)
-    )
-    manual_ip_entry.pack(side="left", expand=True, fill="x", padx=(0, 6))
-
-    def parse_manual_target():
-        raw = manual_ip_entry.get().strip().replace("http://", "").replace("https://", "").strip("/")
-        if not raw:
-            messagebox.showinfo("Manual Connect", "Enter the other PC's IP address shown on its Receive screen.")
-            return None
-        if ":" in raw:
-            host_part, port_part = raw.rsplit(":", 1)
-            return host_part.strip(), int(port_part.strip())
-        return raw, 8000
-
-    ctk.CTkButton(
-        manual_row, text="Send", width=52, height=32, corner_radius=8,
-        fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, font=("Segoe UI", 11, "bold"),
-        command=lambda: (t := parse_manual_target()) and trigger_send_to_device({"type": "pc", "name": t[0], "ip": t[0], "port": t[1]}),
-    ).pack(side="left", padx=(0, 4))
-    ctk.CTkButton(
-        manual_row, text="Browse", width=58, height=32, corner_radius=8,
-        fg_color=C_CARD_ALT, hover_color=C_HOVER, border_width=1, border_color=C_BORDER,
-        font=("Segoe UI", 11, "bold"),
-        command=lambda: (t := parse_manual_target()) and open_peer_browser(root, t[0], t[0], t[1]),
-    ).pack(side="right")
-
-    last_devices_sig = [None]
-
-    def refresh_devices_list():
-        devs = get_active_devices()
-        sig = [(d["id"], d["type"], d["name"], d["ip"], d["port"]) for d in devs]
-        if sig != last_devices_sig[0]:
-            last_devices_sig[0] = sig
-            for c in peers_scroll.winfo_children():
-                c.destroy()
-            if not devs:
-                ctk.CTkLabel(
-                    peers_scroll,
-                    text="No nearby devices yet.\n\nOpen PC Drop on another PC\nor open the link on your phone.",
-                    text_color=C_DIM,
-                    font=("Segoe UI", 11),
-                ).pack(pady=36)
-            else:
-                for d in devs:
-                    row = ctk.CTkFrame(peers_scroll, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER)
-                    row.pack(fill="x", pady=3, padx=2)
-                    icon = "📱" if d["type"] == "phone" else ("🌐" if d["type"] == "web" else "💻")
-                    sub = "Phone (Live)" if d["type"] == "phone" else f"{d['ip']}:{d['port']}"
-
-                    info_d = ctk.CTkFrame(row, fg_color="transparent")
-                    info_d.pack(side="left", padx=10, pady=7, expand=True, fill="x")
-                    ctk.CTkLabel(info_d, text=f"{icon}  {short_path(d['name'], 22)}", anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
-                    ctk.CTkLabel(info_d, text=sub, anchor="w", text_color=C_MUTED, font=("Segoe UI", 10)).pack(anchor="w")
-
-                    if d["type"] == "pc":
-                        ctk.CTkButton(
-                            row, text="Browse", width=56, height=28, corner_radius=7,
-                            fg_color=C_CARD_ALT, hover_color=C_HOVER, font=("Segoe UI", 10, "bold"),
-                            command=lambda peer=d: open_peer_browser(root, peer["name"], peer["ip"], peer["port"]),
-                        ).pack(side="right", padx=(4, 6))
-
-                    ctk.CTkButton(
-                        row, text="Send", width=54, height=28, corner_radius=7,
-                        fg_color=C_GREEN if d["type"] in ("phone", "web") else C_ACCENT,
-                        hover_color=C_GREEN_HOV if d["type"] in ("phone", "web") else C_ACCENT_HOV,
-                        font=("Segoe UI", 10, "bold"),
-                        command=lambda dev=d: trigger_send_to_device(dev),
-                    ).pack(side="right", padx=(4, 6 if d["type"] in ("phone", "web") else 0))
-
-        root.after(1500, refresh_devices_list)
-
-    # ================= SMOOTH 30 FPS AUTO-HIDING TRANSFER DRAWER =================
-    transfer_drawer = ctk.CTkFrame(workspace, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
-
-    td_head = ctk.CTkFrame(transfer_drawer, fg_color="transparent")
-    td_head.pack(fill="x", padx=16, pady=(10, 6))
-
-    td_title = ctk.CTkLabel(td_head, text="Transferring...", anchor="w", text_color=C_SKY, font=("Segoe UI", 12, "bold"))
-    td_title.pack(side="left", expand=True, fill="x")
-
-    active_transfer = {
-        "id": None,
-        "cancel_all_fn": None,
-        "cancel_file_fn": None,
-        "rows": {},
-        "disp_overall": 0.0,
-        "last_header": "",
-        "loop_job": None,
-        "finished": False,
-    }
-    hide_panel_job = [None]
-
-    def stop_render_loop():
-        job = active_transfer.get("loop_job")
-        if job is not None:
+        def submit(sending):
+            value = entry.get().strip().removeprefix("http://").rstrip("/")
             try:
-                root.after_cancel(job)
-            except Exception:
-                pass
-            active_transfer["loop_job"] = None
-
-    def hide_transfer_drawer():
-        hide_panel_job[0] = None
-        stop_render_loop()
-        if transfer_drawer.winfo_ismapped():
-            transfer_drawer.pack_forget()
-        active_transfer["id"] = None
-        active_transfer["cancel_all_fn"] = None
-        active_transfer["cancel_file_fn"] = None
-
-    def on_cancel_all_click():
-        fn = active_transfer.get("cancel_all_fn")
-        if callable(fn):
-            fn()
-        else:
-            hide_transfer_drawer()
-
-    td_cancel_all_btn = ctk.CTkButton(
-        td_head, text="Cancel All", width=80, height=26, corner_radius=7,
-        fg_color="transparent", hover_color=C_RED_HOV, text_color=C_RED,
-        border_width=1, border_color="#4a2330", font=("Segoe UI", 11, "bold"),
-        command=on_cancel_all_click,
-    )
-    td_cancel_all_btn.pack(side="right", padx=(8, 0))
-
-    td_overall_bar = ctk.CTkProgressBar(transfer_drawer, height=5, fg_color=C_SIDEBAR, progress_color=C_SKY)
-    td_overall_bar.set(0)
-    td_overall_bar.pack(fill="x", padx=16, pady=(0, 8))
-
-    td_files_scroll = ctk.CTkScrollableFrame(transfer_drawer, height=115, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=10)
-    td_files_scroll.pack(fill="x", padx=14, pady=(0, 12))
-
-    def render_transfer_frame():
-        active_transfer["loop_job"] = None
-        tid = active_transfer["id"]
-        if not tid:
-            return
-
-        with ui_state_lock:
-            if ui_pending_state["transfer_id"] != tid:
+                host, colon, text = value.partition(":")
+                address = ipaddress.IPv4Address(host.strip())
+                port = int(text) if colon else 8000
+                if address.is_unspecified or address.is_multicast or not 1 <= port <= 65535:
+                    raise ValueError()
+            except ValueError:
+                error.configure(text="Use a valid IPv4 address and port.")
                 return
-            header_text = ui_pending_state["header_text"]
-            target_overall = ui_pending_state["overall_pct"]
-            state = ui_pending_state["state"]
-            file_snapshot = dict(ui_pending_state["file_updates"])
-
-        if header_text and header_text != active_transfer["last_header"]:
-            active_transfer["last_header"] = header_text
-            td_title.configure(text=header_text)
-
-        if target_overall is not None:
-            cur = active_transfer["disp_overall"]
-            if state in ("done", "cancelled") or abs(target_overall - cur) < 0.002 or target_overall < cur:
-                nxt = target_overall
+            win.destroy()
+            if sending:
+                send_to(dict(name=str(address), type="pc", ip=str(address), port=port))
             else:
-                nxt = cur + (target_overall - cur) * 0.32
-            if abs(nxt - cur) >= 0.001 or state in ("done", "cancelled"):
-                active_transfer["disp_overall"] = nxt
-                td_overall_bar.set(max(0.0, min(1.0, nxt)))
+                webbrowser.open(f"http://{address}:{port}/")
 
-        for key, (target_pct, st_txt) in file_snapshot.items():
-            w = active_transfer["rows"].get(key)
-            if not w:
-                continue
-            is_done = st_txt in ("Done", "✔ Done")
-            is_canc = st_txt in ("Cancelled", "Skipped", "Declined", "Failed")
-            if st_txt != w["last_txt"]:
-                w["last_txt"] = st_txt
-                color = C_GREEN if is_done else (C_RED if is_canc else C_SKY)
-                w["status"].configure(text=st_txt, text_color=color)
-            if target_pct is not None:
-                cur_f = w["disp_pct"]
-                if is_done or is_canc or abs(target_pct - cur_f) < 0.002 or target_pct < cur_f:
-                    nxt_f = target_pct
-                else:
-                    nxt_f = cur_f + (target_pct - cur_f) * 0.32
-                if abs(nxt_f - cur_f) >= 0.001 or is_done or is_canc:
-                    w["disp_pct"] = nxt_f
-                    w["bar"].set(max(0.0, min(1.0, nxt_f)))
-            if is_done and not w["sealed"]:
-                w["sealed"] = True
-                w["bar"].configure(progress_color=C_GREEN)
-                if w["x_btn"].winfo_ismapped():
-                    w["x_btn"].pack_forget()
-            elif is_canc and not w["sealed"]:
-                w["sealed"] = True
-                w["name"].configure(text_color=C_DIM)
-                w["bar"].configure(progress_color=C_RED)
-                if w["x_btn"].winfo_ismapped():
-                    w["x_btn"].pack_forget()
+        row = ui.frame(win)
+        row.pack(fill="x", padx=22, pady=10)
+        ui.button(row, "Send files", lambda: submit(True), "send", "primary", 180, 42, 14).pack(side="left")
+        ui.button(row, "Open in browser", lambda: submit(False), "globe", "soft", 202, 42, 14).pack(side="right")
+        entry.bind("<Return>", lambda _: submit(False))
 
-        if state == "done" and not active_transfer["finished"]:
-            active_transfer["finished"] = True
-            td_title.configure(text_color=C_GREEN)
-            td_overall_bar.configure(progress_color=C_GREEN)
-            td_overall_bar.set(1.0)
-            td_cancel_all_btn.configure(
-                text="Dismiss", text_color=C_MUTED, border_color=C_BORDER, hover_color=C_HOVER,
-                command=hide_transfer_drawer,
-            )
-            hide_panel_job[0] = root.after(4000, hide_transfer_drawer)
+    device_head = ui.frame(body)
+    device_head.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=(0, 10))
+    ui.label(device_head, "Nearby devices", 19, bold=True, height=32).pack(side="left")
+    count_label = ui.label(device_head, "", 13, ui.BLUE, True, width=28, height=24, fg_color="#25294d",
+                           anchor="center", corner_radius=12)
+    scan = ui.label(device_head, "", 13, ui.MUTED, image=ui.image("radar", 17, ui.BLUE), compound="left")
+    scan.pack(side="right", padx=(0, 4))
+
+    devices = ui.frame(body, ui.CARD, 19, True, height=1)
+    devices.grid(row=1, column=1, sticky="nsew", padx=(10, 0))
+    devices.pack_propagate(False)
+    ui.button(devices, "Connect by IP", connect, "link", "text", 155, 34, 14).pack(side="bottom", pady=(6, 9))
+    tk.Frame(devices, bg=ui.BORDER, height=1).pack(side="bottom", fill="x", padx=18)
+    waiting = ui.frame(devices, ui.CARD)
+    center = ui.frame(waiting)
+    center.place(relx=.5, rely=.5, anchor="center")
+    radar = ui.label(center, "", image=ui.image("search", (113, 78)))
+    radar.pack(pady=(0, 8))
+    no_devices = ui.label(center, "", 16, bold=True)
+    no_devices.pack()
+    hint = ui.label(center, "", 13, ui.MUTED, justify="center", anchor="center", wraplength=325)
+    hint.pack(pady=(5, 0))
+    peer_rows = ui.scroll(devices, height=1)
+
+    def size_illustrations(event):
+        height = event.height / ctk.ScalingTracker.get_widget_scaling(files)
+        file_h, radar_h = (42, 49) if height < 210 else (56, 61) if height < 238 else (74, 78)
+        art.configure(image=ui.image("files", (round(1.4 * file_h), file_h)))
+        radar.configure(image=ui.image("search", (round(1.45 * radar_h), radar_h)))
+
+    files.bind("<Configure>", size_illustrations)
+
+    def render_devices(devs, online, available):
+        for child in peer_rows.winfo_children():
+            child.destroy()
+        scan.configure(text="  Scanning" if online and available else "  Paused")
+        if not devs:
+            count_label.pack_forget()
+            peer_rows.pack_forget()
+            waiting.pack(fill="both", expand=True, padx=12, pady=(10, 0))
+            no_devices.configure(text="Looking for devices" if online and available else "Discovery paused")
+            hint.configure(text=("Join Wi-Fi or start a hotspot." if not online else
+                "Open PC Drop on another phone or computer on the same Wi-Fi." if available else
+                "Use QR & link or connect by IP."))
             return
-        elif state == "cancelled" and not active_transfer["finished"]:
-            active_transfer["finished"] = True
-            td_title.configure(text_color=C_RED)
-            td_overall_bar.configure(progress_color=C_RED)
-            td_cancel_all_btn.configure(
-                text="Dismiss", text_color=C_MUTED, border_color=C_BORDER, hover_color=C_HOVER,
-                command=hide_transfer_drawer,
-            )
-            hide_panel_job[0] = root.after(2500, hide_transfer_drawer)
-            return
+        waiting.pack_forget()
+        count_label.configure(text=str(len(devs)))
+        count_label.pack(side="left", padx=9)
+        peer_rows.pack(fill="both", expand=True, padx=(15, 6), pady=(9, 0))
+        for i, device in enumerate(devs):
+            if i:
+                tk.Frame(peer_rows, bg=ui.BORDER, height=1).pack(fill="x")
+            row = ui.frame(peer_rows)
+            row.pack(fill="x", pady=10)
+            kind = device["type"]
+            is_pc = kind == "pc"
+            is_web = kind in ("phone", "web")
+            if not is_web:
+                ui.button(row, "Browse", lambda d=device: browse(d), "folder", "soft", 96, 36).pack(side="right")
+            ui.button(row, "Send", lambda d=device: send_to(d), "send", "primary", 86, 36).pack(
+                side="right", padx=(5, 7 if not is_web else 0))
+            ico = "laptop" if is_pc else "globe" if kind == "web" else "phone"
+            ui.tile(row, ico, ui.BLUE if is_pc else ui.CYAN, "#282d52" if is_pc else "#17354a").pack(side="left", padx=(0, 12))
+            desc = ui.frame(row)
+            desc.pack(side="left", expand=True, fill="x")
+            name = device["name"].removesuffix(f" ({device['ip']})")
+            ui.label(desc, short_path(name, 26), 15, bold=True).pack(anchor="w")
+            subtitle = "Browser  ·  " + device["ip"] if is_web else f"{device['ip']}:{device['port']}"
+            ui.label(desc, subtitle, 13, ui.MUTED).pack(anchor="w", pady=(3, 0))
 
-        if not active_transfer["finished"]:
-            active_transfer["loop_job"] = root.after(33, render_transfer_frame)
+    last_seen = None
 
-    def _start_transfer_ui(transfer_id, title, files_list, cancel_all_fn, cancel_file_fn=None):
-        def _apply():
-            if hide_panel_job[0] is not None:
-                try:
-                    root.after_cancel(hide_panel_job[0])
-                except Exception:
-                    pass
-                hide_panel_job[0] = None
-            stop_render_loop()
+    def refresh_dashboard():
+        nonlocal last_seen
+        ip, name = get_local_ip(), get_connected_network_name()
+        devs = get_active_devices()
+        state = ip, name, discovery.error, devs
+        if state != last_seen:
+            last_seen = state
+            banner.network(ip, PORT, not discovery.error)
+            network_label.configure(text="  " + (short_path(name, 26) if ip else "Offline"))
+            render_devices(devs, bool(ip), not discovery.error)
+        root.after(1250, refresh_dashboard)
 
-            active_transfer["id"] = transfer_id
-            active_transfer["cancel_all_fn"] = cancel_all_fn
-            active_transfer["cancel_file_fn"] = cancel_file_fn
-            active_transfer["rows"] = {}
-            active_transfer["disp_overall"] = 0.0
-            active_transfer["last_header"] = title
-            active_transfer["finished"] = False
-
-            td_title.configure(text=title, text_color=C_SKY)
-            td_overall_bar.configure(progress_color=C_SKY)
-            td_overall_bar.set(0)
-            td_cancel_all_btn.configure(
-                text="Cancel All", text_color=C_RED, border_color="#4a2330", hover_color=C_RED_HOV,
-                command=on_cancel_all_click,
-            )
-
-            for c in td_files_scroll.winfo_children():
-                c.destroy()
-
-            for f in files_list:
-                fkey = str(f["key"])
-                row = ctk.CTkFrame(td_files_scroll, fg_color=C_CARD, corner_radius=8, border_width=1, border_color=C_BORDER)
-                row.pack(fill="x", pady=3, padx=3)
-
-                left_col = ctk.CTkFrame(row, fg_color="transparent")
-                left_col.pack(side="left", fill="x", expand=True, padx=(10, 6), pady=6)
-
-                top_r = ctk.CTkFrame(left_col, fg_color="transparent")
-                top_r.pack(fill="x")
-
-                name_l = ctk.CTkLabel(top_r, text=short_path(f["name"], 44), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold"))
-                name_l.pack(side="left", expand=True, fill="x")
-
-                init_st = f.get("status", "Queued")
-                st_l = ctk.CTkLabel(top_r, text=init_st, anchor="e", text_color=C_MUTED, font=("Segoe UI", 10))
-                st_l.pack(side="right", padx=(8, 0))
-
-                f_bar = ctk.CTkProgressBar(left_col, height=4, fg_color=C_SIDEBAR, progress_color=C_ACCENT)
-                f_bar.set(0)
-                f_bar.pack(fill="x", pady=(4, 0))
-
-                x_btn = ctk.CTkButton(
-                    row, text="✕", width=28, height=28, corner_radius=7,
-                    fg_color="transparent", hover_color=C_RED_HOV, text_color="#cbd5e1",
-                    font=("Segoe UI", 12),
-                    command=lambda k=fkey: cancel_file_fn(k) if callable(cancel_file_fn) else None,
-                )
-                x_btn.pack(side="right", padx=(0, 8))
-
-                active_transfer["rows"][fkey] = {
-                    "name": name_l,
-                    "status": st_l,
-                    "bar": f_bar,
-                    "x_btn": x_btn,
-                    "disp_pct": 0.0,
-                    "last_txt": init_st,
-                    "sealed": False,
-                }
-
-            if not transfer_drawer.winfo_ismapped():
-                transfer_drawer.pack(side="bottom", fill="x", padx=24, pady=(0, 14), before=content_area)
-
-            active_transfer["loop_job"] = root.after(33, render_transfer_frame)
-
-        root.after(0, _apply)
-
-    transfer_ui_hooks["start"] = _start_transfer_ui
-
-    # ================= INCOMING APPROVAL DIALOG =================
     def show_approval_dialog(session_id, device_name, files, total_bytes):
         def _open_modal():
             root.deiconify()
@@ -5334,13 +4861,9 @@ def launch_gui():
             root.attributes("-topmost", True)
             root.after(200, lambda: root.attributes("-topmost", False))
 
-            modal = ctk.CTkToplevel(root, fg_color=C_BG)
-            modal.title("Incoming File Share")
-            modal.geometry("500x460")
-            modal.minsize(460, 420)
+            dialog_height = min(470, 246 + 46 * len(files))
+            modal = ui.dialog(root, "Incoming transfer", 520, dialog_height, apply_window_branding, modal=True)
             modal.attributes("-topmost", True)
-            modal.grab_set()
-            apply_window_branding(modal)
 
             chosen_dir = [UPLOAD_DIR]
             skipped_names = set()
@@ -5392,12 +4915,12 @@ def launch_gui():
                 if modal.winfo_exists():
                     modal.destroy()
 
-            ctk.CTkLabel(modal, text="Incoming Transfer", text_color=C_TEXT, font=("Segoe UI", 19, "bold")).pack(side="top", pady=(16, 2))
+            ctk.CTkLabel(modal, text="Receive files?", text_color=ui.INK, font=(ui.FONT, 22, "bold")).pack(side="top", pady=(16, 2))
             sub_lbl = ctk.CTkLabel(
                 modal,
-                text=f"{device_name}  •  {len(files)} file(s) ({format_size(total_bytes)})",
-                text_color=C_SKY,
-                font=("Segoe UI", 12, "bold"),
+                text="",
+                text_color=ui.BLUE, wraplength=460,
+                font=(ui.FONT, 14, "bold"),
             )
             sub_lbl.pack(side="top", pady=(0, 10))
 
@@ -5405,22 +4928,22 @@ def launch_gui():
             action_row.pack(side="bottom", fill="x", padx=20, pady=(6, 16))
 
             ctk.CTkButton(
-                action_row, text="Accept", fg_color=C_GREEN, hover_color=C_GREEN_HOV,
+                action_row, text="Accept", fg_color=ui.PRIMARY, hover_color=ui.HOVER,
                 height=40, corner_radius=10, font=("Segoe UI", 13, "bold"), command=lambda: decide("approved")
             ).pack(side="left", expand=True, fill="x", padx=(0, 6))
 
             ctk.CTkButton(
-                action_row, text="Decline", fg_color="transparent", hover_color=C_RED_HOV,
-                text_color=C_RED, border_width=1, border_color="#4a2330",
+                action_row, text="Decline", fg_color="transparent", hover_color=ui.SOFT,
+                text_color=ui.RED, border_width=1, border_color="#4a2330",
                 height=40, corner_radius=10, font=("Segoe UI", 13, "bold"), command=lambda: decide("rejected")
             ).pack(side="right", expand=True, fill="x", padx=(6, 0))
 
-            save_row = ctk.CTkFrame(modal, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER)
+            save_row = ctk.CTkFrame(modal, fg_color=ui.CARD, corner_radius=10, border_width=1, border_color=ui.BORDER)
             save_row.pack(side="bottom", fill="x", padx=20, pady=(8, 6))
 
             save_lbl = ctk.CTkLabel(
                 save_row, text=f"Save to:  {short_path(chosen_dir[0], 36)}", anchor="w",
-                text_color=C_MUTED, font=("Segoe UI", 11)
+                text_color=ui.MUTED, font=(ui.FONT, 13)
             )
             save_lbl.pack(side="left", padx=12, pady=8, expand=True, fill="x")
 
@@ -5431,44 +4954,47 @@ def launch_gui():
                 modal.lift()
                 if picked:
                     chosen_dir[0] = picked
-                    save_lbl.configure(text=f"Save to:  {short_path(picked, 36)}", text_color=C_GREEN)
+                    save_lbl.configure(text=f"Save to:  {short_path(picked, 36)}", text_color=ui.GREEN)
 
             ctk.CTkButton(
                 save_row, text="Change", width=72, height=28, corner_radius=7,
-                fg_color=C_CARD_ALT, hover_color=C_HOVER, font=("Segoe UI", 11, "bold"),
+                fg_color=ui.SOFT, hover_color=ui.HOVER, font=(ui.FONT, 13, "bold"),
                 command=pick_incoming_folder
             ).pack(side="right", padx=8, pady=5)
 
-            preview_scroll = ctk.CTkScrollableFrame(modal, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=12, border_width=1, border_color=C_BORDER)
+            preview_scroll = ctk.CTkScrollableFrame(modal, fg_color=ui.BG, scrollbar_button_color=ui.SOFT, scrollbar_button_hover_color=ui.HOVER, corner_radius=12, border_width=1, border_color=ui.BORDER)
             preview_scroll.pack(side="top", fill="both", expand=True, padx=20, pady=(0, 4))
 
             def render_preview():
                 for c in preview_scroll.winfo_children():
                     c.destroy()
                 kept = [f for f in files if f["name"] not in skipped_names]
-                sub_lbl.configure(text=f"{device_name}  •  {len(kept)}/{len(files)} file(s) ({format_size(sum(f['size'] for f in kept))})")
+                count = str(len(files)) if len(kept) == len(files) else f"{len(kept)} of {len(files)}"
+                unit = "file" if len(files) == 1 else "files"
+                sub_lbl.configure(text=f"{short_path(device_name, 30)}  •  {count} {unit}  •  {format_size(sum(f['size'] for f in kept))}")
                 for f in files:
                     is_skip = f["name"] in skipped_names
-                    row = ctk.CTkFrame(preview_scroll, fg_color=C_CARD, corner_radius=8)
+                    row = ctk.CTkFrame(preview_scroll, fg_color=ui.CARD, corner_radius=8)
                     row.pack(fill="x", pady=3, padx=2)
+                    ui.label(row, "", image=ui.image("file", 19, ui.DIM if is_skip else ui.BLUE)).pack(side="left", padx=(12, 0))
                     ctk.CTkLabel(
                         row,
                         text=f"{short_path(f['name'], 36)}  ({format_size(f['size'])})",
                         anchor="w",
-                        text_color=C_DIM if is_skip else C_TEXT,
-                        font=("Segoe UI", 11),
+                        text_color=ui.DIM if is_skip else ui.INK,
+                        font=(ui.FONT, 13),
                     ).pack(side="left", padx=10, pady=6, expand=True, fill="x")
 
                     if is_skip:
                         ctk.CTkButton(
-                            row, text="Undo", width=48, height=24, corner_radius=6,
-                            fg_color=C_CARD_ALT, hover_color=C_HOVER, text_color=C_SKY, font=("Segoe UI", 10),
+                            row, text="Undo", width=54, height=28, corner_radius=8,
+                            fg_color=ui.SOFT, hover_color=ui.HOVER, text_color=ui.BLUE, font=(ui.FONT, 12),
                             command=lambda n=f["name"]: (skipped_names.discard(n), render_preview()),
                         ).pack(side="right", padx=6)
                     else:
                         ctk.CTkButton(
-                            row, text="✕", width=26, height=26, corner_radius=6,
-                            fg_color="transparent", hover_color=C_RED_HOV, text_color="#cbd5e1", font=("Segoe UI", 11),
+                            row, text="Skip", width=54, height=28, corner_radius=8,
+                            fg_color="transparent", hover_color=ui.SOFT, text_color=ui.MUTED, font=(ui.FONT, 12),
                             command=lambda n=f["name"]: (skipped_names.add(n), render_preview()),
                         ).pack(side="right", padx=6)
 
@@ -5487,30 +5013,22 @@ def launch_gui():
 
             modal.after(500, watch_sender_cancel)
             modal.protocol("WM_DELETE_WINDOW", lambda: decide("rejected"))
+            modal.bind("<Escape>", lambda _: decide("rejected"))
 
         root.after(0, _open_modal)
 
     approval_prompt_callback = show_approval_dialog
+    start_discovery_service()
 
-    last_net = [get_local_ip(), get_connected_network_name()]
-
-    def sync_network_labels():
-        cur_ip = get_local_ip()
-        cur_net = get_connected_network_name()
-        if cur_net != last_net[1]:
-            last_net[1] = cur_net
-            net_name_lbl.configure(text=short_path(cur_net, 20))
-        if cur_ip != last_net[0]:
-            last_net[0] = cur_ip
-            new_url = f"http://{cur_ip}:{PORT}/"
-            ip_lbl.configure(text=f"{cur_ip}:{PORT}")
-            url_lbl.configure(text=new_url)
-            update_qr(new_url)
-        root.after(2500, sync_network_labels)
-
-    refresh_devices_list()
-    root.after(2500, sync_network_labels)
-    root.mainloop()
+    refresh_dashboard()
+    try:
+        root.mainloop()
+    finally:
+        transfer_feed = None
+        folder_change_listeners.remove(transfers.set_folder)
+        discovery.stop()
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":

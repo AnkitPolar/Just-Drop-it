@@ -3,6 +3,12 @@
     <style name="Theme.PCDrop.Splash" parent="Theme.SplashScreen">
         <item name="windowSplashScreenBackground">#09090b</item>
         <item name="windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>
-        <item name="postSplashScreenTheme">@style/Theme.Material3.Dark.NoActionBar</item>
+        <item name="postSplashScreenTheme">@style/Theme.PCDrop</item>
+    </style>
+    <style name="Theme.PCDrop" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">#0B0D15</item>
+        <item name="colorSurface">#181B28</item>
+        <item name="colorOnSurface">#F4F6FF</item>
+        <item name="colorPrimary">#A1AEFF</item>
     </style>
 </resources>

@@ -1,155 +1,227 @@
 package com.ankitpolar.pcdrop
 
-import android.graphics.Bitmap
+import android.Manifest
+import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
-import android.view.Gravity
-import android.widget.Button
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import android.provider.Settings
+import android.text.format.Formatter
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
-import java.net.Inet4Address
-import java.net.NetworkInterface
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import java.io.IOException
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
-
+    private val storage by lazy { MobileStorage(applicationContext) }
+    private val worker = Executors.newSingleThreadExecutor()
+    private val deviceName by lazy {
+        runCatching { Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) }
+            .getOrNull()?.trim()?.takeIf { it.isNotBlank() }?.take(64) ?: Build.MODEL
+    }
     private var server: LocalServer? = null
-    private lateinit var urlText: TextView
-    private lateinit var statusText: TextView
-    private lateinit var qrImage: ImageView
-    private val port = 8000
+    private var discovery: LanDiscovery? = null
+    private var multicast: WifiManager.MulticastLock? = null
+    private var sendAfterPicking: Peer? = null
+    private var sending = false
+    private var link = ""
+    private lateinit var home: HomeView
+    private var panel: BrowserPanel? = null
 
-    private val pickFilesLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            if (!uris.isNullOrEmpty()) {
-                server?.setFiles(uris)
-                statusText.text = "Ready to share ${uris.size} file(s). Other phone can tap Save now."
+    // Direct selections must never become public downloads, even if the activity
+    // is recreated while the Android file picker is in front.
+    private val directPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val target = sendAfterPicking
+        sendAfterPicking = null
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        if (target == null) {
+            notice("Select the receiving device again.")
+            return@registerForActivityResult
+        }
+        sending = true
+        worker.execute {
+            try {
+                PeerSender(target, ::report).send(deviceName, uris.mapIndexed(storage::sharedFile))
+            } catch (e: Exception) {
+                notice(e.message ?: "Could not open the selected files.")
+            } finally {
+                runOnUiThread { sending = false }
             }
         }
+    }
+
+    private val browserPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        worker.execute {
+            try {
+                val files = uris.mapIndexed(storage::sharedFile)
+                runOnUiThread { share(files) }
+            } catch (e: Exception) {
+                notice("Could not open the selected files.")
+            }
+        }
+    }
+
+    private val writePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (!it) notice("Allow storage access to receive files in Downloads.")
+    }
+
+    private fun notice(message: String) = runOnUiThread {
+        if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun report(event: TransferUpdate) = runOnUiThread {
+        if (!isDestroyed) home.update(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        window.statusBarColor = Color.parseColor("#09090b")
-        window.navigationBarColor = Color.parseColor("#09090b")
-
-        val root = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#09090b")) }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(48, 72, 48, 64)
-        }
-        root.addView(col)
-
-        val title = TextView(this).apply {
-            text = "PC Drop Mobile"
-            textSize = 24f
-            setTextColor(Color.parseColor("#f4f4f5"))
-            setTypeface(null, android.graphics.Typeface.BOLD)
-        }
-        val sub = TextView(this).apply {
-            text = "Direct Phone ↔ Phone (No PC Required)"
-            textSize = 13f
-            setTextColor(Color.parseColor("#a1a1aa"))
-            setPadding(0, 8, 0, 32)
-        }
-
-        qrImage = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(560, 560)
-            setPadding(24, 24, 24, 24)
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = 32f
+        window.statusBarColor = Palette.background
+        window.navigationBarColor = Palette.background
+        home = HomeView(this, deviceName, ::help, ::browser, ::downloads, ::send, ::browse)
+        setContentView(home)
+        if (!canWrite()) writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        for (port in 8000..8019) {
+            val candidate = LocalServer(Peer.local(deviceName, port), storage::save, ::approve, ::report)
+            try {
+                candidate.start(60_000, true)
+                server = candidate
+                break
+            } catch (_: IOException) {
+                candidate.stop()
             }
         }
-
-        urlText = TextView(this).apply {
-            textSize = 16f
-            setTextColor(Color.parseColor("#38bdf8"))
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setPadding(0, 28, 0, 24)
-        }
-
-        val pickBtn = Button(this).apply {
-            text = "Pick Files to Share"
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            textSize = 15f
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#6366f1"))
-                cornerRadius = 24f
-            }
-            setPadding(48, 28, 48, 28)
-            setOnClickListener { pickFilesLauncher.launch(arrayOf("*/*")) }
-        }
-
-        statusText = TextView(this).apply {
-            text = "Received files save to Downloads/PC Drop"
-            textSize = 13f
-            setTextColor(Color.parseColor("#10b981"))
-            gravity = Gravity.CENTER
-            setPadding(0, 28, 0, 0)
-        }
-
-        col.addView(title)
-        col.addView(sub)
-        col.addView(qrImage)
-        col.addView(urlText)
-        col.addView(pickBtn)
-        col.addView(statusText)
-        setContentView(root)
-
-        startServer()
+        if (server == null) home.network("", emptyList(), false, serverReady = false)
     }
 
-    private fun startServer() {
-        val ip = getLocalIpAddress()
-        val link = "http://$ip:$port/"
-        urlText.text = link
-        qrImage.setImageBitmap(generateQr(link))
-        server = LocalServer(this, port) { msg ->
-            runOnUiThread { statusText.text = msg }
-        }.apply {
-            try { start() } catch (e: Exception) { statusText.text = "Server error: ${e.message}" }
-        }
+    private fun help() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("How to share files")
+            .setMessage("Connect both devices to the same Wi-Fi or hotspot. Keep PC Drop open on both.\n\n" +
+                "Send files\nChoose a nearby device, pick files and accept on the other screen.\n\n" +
+                "Browse\nOpen the other device’s sharing page in your browser.\n\n" +
+                "QR & link\nUse this for a device without the app. Files you choose there are available to anyone on this network until you stop sharing.")
+            .setPositiveButton("Got it", null).show()
     }
 
-    private fun getLocalIpAddress(): String {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
-        for (intf in interfaces) {
-            if (!intf.isUp || intf.isLoopback) continue
-            for (addr in intf.inetAddresses) {
-                if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                    val host = addr.hostAddress ?: continue
-                    if (host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")) {
-                        return host
-                    }
-                }
-            }
-        }
-        return "127.0.0.1"
+    private fun send(peer: Peer) {
+        if (sending) return notice("Wait for the current transfer to finish.")
+        sendAfterPicking = peer
+        directPicker.launch(arrayOf("*/*"))
     }
 
-    private fun generateQr(content: String): Bitmap {
-        val size = 512
-        val bits = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
-        for (x in 0 until size) {
-            for (y in 0 until size) {
-                bmp.setPixel(x, y, if (bits[x, y]) Color.parseColor("#09090b") else Color.WHITE)
+    private fun browse(peer: Peer) {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(peer.url))) }
+            .onFailure { notice("Open ${peer.url} in a browser.") }
+    }
+
+    private fun downloads() {
+        runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+            .onFailure { notice("Open Downloads/PC Drop in your file manager.") }
+    }
+
+    private fun share(files: List<SharedFile>) {
+        if (isDestroyed) return
+        server?.sharedFiles = files
+        home.shared(files)
+        panel?.showShared(files)
+    }
+
+    private fun browser() {
+        val local = server ?: return notice(getString(R.string.no_port_available))
+        val sheet = BottomSheetDialog(this)
+        val content = BrowserPanel(this, sheet::dismiss, {
+            if (link.isNotEmpty()) {
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PC Drop", link))
+                if (Build.VERSION.SDK_INT < 33) notice("Link copied")
+            }
+        }, {
+            if (sending) notice("Wait for the current transfer to finish.")
+            else browserPicker.launch(arrayOf("*/*"))
+        }, { share(emptyList()) })
+        panel = content
+        content.background = surface(Palette.card, 26)
+        content.showLink(link)
+        content.showShared(local.sharedFiles)
+        sheet.setContentView(content)
+        sheet.setOnDismissListener { panel = null }
+        sheet.behavior.apply {
+            skipCollapsed = true
+            state = BottomSheetBehavior.STATE_EXPANDED
+        }
+        sheet.show()
+        sheet.findViewById<android.view.View>(com.google.android.material.R.id.design_bottom_sheet)
+            ?.setBackgroundColor(Color.TRANSPARENT)
+    }
+
+    private fun canWrite() = Build.VERSION.SDK_INT >= 29 ||
+        checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    private fun approve(ip: String, files: List<IncomingFile>, decide: (Boolean) -> Unit) = runOnUiThread {
+        if (isFinishing || isDestroyed || !canWrite()) {
+            decide(false)
+            notice("Allow storage access to receive files.")
+            return@runOnUiThread
+        }
+        val names = files.joinToString("\n", limit = 10) { it.name.take(100) }
+        val size = Formatter.formatFileSize(this, files.sumOf { it.size })
+        val title = if (files.size == 1) "Receive a file?" else "Receive ${files.size} files?"
+        val sender = server?.peers?.find { it.ip == ip }?.let { "${it.name} ($ip)" } ?: ip
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setMessage("From $sender\n$size  ·  Downloads/PC Drop\n\n$names")
+            .setPositiveButton("Accept") { _, _ -> decide(true) }
+            .setNegativeButton("Decline") { _, _ -> decide(false) }
+            .setOnCancelListener { decide(false) }.show()
+        val timeout = Runnable { if (dialog.isShowing) dialog.cancel() }
+        home.postDelayed(timeout, 120_000)
+        dialog.setOnDismissListener { home.removeCallbacks(timeout) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val local = server ?: return
+        val wifi = applicationContext.getSystemService(WifiManager::class.java)
+        multicast = runCatching {
+            wifi?.createMulticastLock("PC Drop")?.apply { acquire() }
+        }.getOrNull()
+        lateinit var service: LanDiscovery
+        service = LanDiscovery(local.self) { ip, peers, available ->
+            runOnUiThread {
+                if (discovery !== service) return@runOnUiThread
+                link = if (ip == null) "" else "http://$ip:${local.self.port}/"
+                local.peers = peers
+                home.network(link, peers, available)
+                panel?.showLink(link)
             }
         }
-        return bmp
+        discovery = service
+        service.start()
+    }
+
+    override fun onStop() {
+        discovery?.stop()
+        discovery = null
+        multicast?.let { if (it.isHeld) it.release() }
+        multicast = null
+        server?.peers = emptyList()
+        super.onStop()
     }
 
     override fun onDestroy() {
+        worker.shutdownNow()
         server?.stop()
         super.onDestroy()
     }

@@ -1,127 +1,107 @@
 package com.ankitpolar.pcdrop
 
-import android.content.ContentValues
-import android.content.Context
-import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
-import android.provider.OpenableColumns
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
-import java.net.URLDecoder
-import java.util.concurrent.CopyOnWriteArrayList
+import java.io.DataInputStream
+import java.io.InputStream
+import java.net.URLEncoder
 
-data class SharedFile(val id: String, val uri: Uri, val name: String, val size: Long)
+data class SharedFile(val id: String, val name: String, val size: Long, val open: () -> InputStream)
 
-class LocalServer(
-    private val context: Context,
-    port: Int,
-    private val onLog: (String) -> Unit
-) : NanoHTTPD(port) {
+internal class LocalServer(
+    val self: Peer,
+    private val save: (IncomingFile, InputStream) -> Unit,
+    private val approve: (String, List<IncomingFile>, (Boolean) -> Unit) -> Unit,
+    private val onLog: (TransferUpdate) -> Unit,
+    host: String? = null
+) : NanoHTTPD(host, self.port) {
+    private val transfers = IncomingTransfers()
+    @Volatile var sharedFiles = emptyList<SharedFile>()
+    @Volatile var peers = emptyList<Peer>()
 
-    val sharedFiles = CopyOnWriteArrayList<SharedFile>()
-
-    fun setFiles(uris: List<Uri>) {
-        sharedFiles.clear()
-        uris.forEachIndexed { idx, uri ->
-            var name = "file_$idx"
-            var size = 0L
-            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (c.moveToFirst()) {
-                    if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
-                    if (sizeIdx >= 0) size = c.getLong(sizeIdx)
-                }
-            }
-            sharedFiles.add(SharedFile(idx.toString(), uri, name, size))
-        }
-    }
+    private fun json(value: Any): Response =
+        newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", value.toString())
+            .apply { addHeader("Cache-Control", "no-store") }
 
     override fun serve(session: IHTTPSession): Response {
         val uri = session.uri
+        val ip = session.remoteIpAddress
+        val sid = session.parameters["session_id"]?.firstOrNull().orEmpty()
+        val length = session.headers["content-length"]?.toLongOrNull() ?: -1
+        val name = session.parameters["filename"]?.firstOrNull()
+        val post = session.method == Method.POST
         return try {
             when {
                 uri == "/" && session.method == Method.GET ->
                     newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", WEB_HTML)
 
-                uri == "/api/files" && session.method == Method.GET -> {
-                    val arr = JSONArray()
-                    for (f in sharedFiles) {
-                        arr.put(JSONObject().apply {
-                            put("id", f.id)
-                            put("name", f.name)
-                            put("size", f.size)
-                        })
-                    }
-                    newFixedLengthResponse(Response.Status.OK, "application/json", arr.toString())
-                }
+                uri == "/api/device" -> json(self.json())
+
+                uri == "/api/devices" -> json(JSONObject().put("devices", JSONArray().apply {
+                    peers.filter { it.ip != ip }.forEach { put(it.json().put("ip", it.ip)) }
+                }))
+
+                uri == "/api/files" && session.method == Method.GET -> json(JSONArray().apply {
+                    sharedFiles.forEach { put(JSONObject().put("id", it.id).put("name", it.name).put("size", it.size)) }
+                })
 
                 uri == "/download" && session.method == Method.GET -> {
-                    val id = session.parameters["id"]?.firstOrNull() ?: ""
+                    val id = session.parameters["id"]?.firstOrNull()
                     val sf = sharedFiles.find { it.id == id }
                         ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found")
-                    val stream = context.contentResolver.openInputStream(sf.uri)
-                        ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Unreadable")
-                    val res = if (sf.size > 0) {
+                    val transfer = Transfer(sf.name, sf.size, onLog)
+                    val stream = transfer.track(sf.open(), download = true)
+                    transfer.start("Sending to browser")
+                    val res = if (sf.size >= 0) {
                         newFixedLengthResponse(Response.Status.OK, "application/octet-stream", stream, sf.size)
                     } else {
                         newChunkedResponse(Response.Status.OK, "application/octet-stream", stream)
                     }
-                    val safe = sf.name.replace("\"", "")
-                    res.addHeader("Content-Disposition", "attachment; filename=\"$safe\"")
-                    onLog("Sent: ${sf.name}")
+                    val encoded = URLEncoder.encode(sf.name, "UTF-8").replace("+", "%20")
+                    res.addHeader("Content-Disposition", "attachment; filename*=UTF-8''$encoded")
                     res
                 }
 
-                uri == "/upload" && session.method == Method.POST -> {
-                    val rawName = session.parameters["name"]?.firstOrNull() ?: "received.bin"
-                    val fileName = File(URLDecoder.decode(rawName, "UTF-8")).name.ifBlank { "received.bin" }
-                    val contentLength = session.headers["content-length"]?.toLongOrNull() ?: 0L
-                    saveIncomingStream(fileName, session.inputStream, contentLength)
-                    onLog("Saved to Downloads/PC Drop: $fileName")
+                uri == "/request_upload" && post -> {
+                    require(length in 1L..1_048_576L)
+                    val bytes = ByteArray(length.toInt())
+                    DataInputStream(session.inputStream).readFully(bytes)
+                    val (id, files) = transfers.request(ip, JSONObject(String(bytes, Charsets.UTF_8)))
+                    approve(ip, files) { accepted -> transfers.decide(id, accepted) }
+                    json(JSONObject().put("mode", "stream").put("session_id", id).put("status", "pending"))
+                }
+
+                uri == "/approval_status" -> json(JSONObject().put("status", transfers.status(sid, ip)))
+
+                (uri == "/cancel_session" || uri == "/cancel_file") && post -> {
+                    transfers.cancel(sid, ip, if (uri == "/cancel_file") name else null)
+                    json(JSONObject().put("ok", true))
+                }
+
+                uri == "/upload" && post -> {
+                    val file = IncomingFile(name.orEmpty(), length)
+                    if (!transfers.claim(sid, ip, file)) {
+                        return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT,
+                            "Transfer not approved").apply { closeConnection(true) }
+                    }
+                    val transfer = Transfer(file.name.substringAfterLast('/'), file.size, onLog, receiving = true)
+                    transfer.start("Receiving from $ip")
+                    try {
+                        save(file, transfer.track(session.inputStream))
+                        transfer.finish("Saved to Downloads/PC Drop")
+                    } catch (e: Exception) {
+                        transfer.finish("Could not save the file. Check storage and Wi-Fi.", failed = true)
+                        throw e
+                    }
                     newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
                 }
 
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found")
             }
         } catch (e: Exception) {
-            onLog("Error: ${e.message}")
-            newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Error")
-        }
-    }
-
-    private fun saveIncomingStream(fileName: String, input: java.io.InputStream, length: Long) {
-        val out = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PC Drop")
-            }
-            val itemUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("Could not create download entry")
-            context.contentResolver.openOutputStream(itemUri)
-                ?: throw IllegalStateException("Could not open output stream")
-        } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PC Drop")
-            dir.mkdirs()
-            FileOutputStream(File(dir, fileName))
-        }
-
-        out.use { os ->
-            val buf = ByteArray(131072)
-            var remaining = length
-            while (remaining > 0) {
-                val read = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
-                if (read <= 0) break
-                os.write(buf, 0, read)
-                remaining -= read
-            }
-            os.flush()
+            newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT,
+                e.message ?: "Transfer failed").apply { closeConnection(true) }
         }
     }
 
@@ -158,23 +138,45 @@ p{color:#a1a1aa;font-size:.82rem;text-align:center;margin-bottom:16px}
 <div class="st" id="st"></div>
 <div class="sec">Files Shared By Host Phone</div>
 <div id="list"><p style="margin:8px 0">Loading...</p></div>
+<div class="sec">Nearby devices</div><div id="peers"></div>
 </div><script>
 let picked=[];const fi=document.getElementById('fi'),sb=document.getElementById('sb');
 fi.onchange=()=>{picked=Array.from(fi.files);sb.disabled=!picked.length;sb.textContent=picked.length?('Send '+picked.length+' File(s)'):'Select Files to Send';};
 async function sendAll(){
-  sb.disabled=true;document.getElementById('bar').style.display='block';
+  sb.disabled=fi.disabled=true;
+  const status=document.getElementById('st');
+  try {
+  status.textContent='Waiting for approval on the other phone…';
+  const files=picked.map(f=>({name:f.name,size:f.size}));
+  const r=await fetch('/request_upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files})});
+  if(!r.ok)throw Error('Could not start transfer. Check the other phone and retry.');
+  const sid=(await r.json()).session_id;
+  for(;;){
+    await new Promise(resolve=>setTimeout(resolve,600));
+    const poll=await fetch('/approval_status?session_id='+sid,{cache:'no-store'});
+    const state=(await poll.json()).status;
+    if(state==='approved')break;
+    if(state!=='pending')throw Error('Transfer declined or expired.');
+  }
+  document.getElementById('bar').style.display='block';
   for(let i=0;i<picked.length;i++){
     const f=picked[i];document.getElementById('st').textContent='Sending '+f.name+' ('+(i+1)+'/'+picked.length+')...';
     await new Promise((res,rej)=>{
-      const x=new XMLHttpRequest();x.open('POST','/upload?name='+encodeURIComponent(f.name),true);
+      const x=new XMLHttpRequest();x.open('POST','/upload?session_id='+sid+'&filename='+encodeURIComponent(f.name),true);
       x.setRequestHeader('Content-Type','application/octet-stream');
       x.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('fill').style.width=((e.loaded/e.total)*100).toFixed(1)+'%';};
-      x.onload=()=>x.status===200?res():rej();x.onerror=rej;x.send(f);
+      x.onload=()=>x.status===200?res():rej(Error('Could not save '+f.name+' on the other phone.'));
+      x.onerror=()=>rej(Error('Connection lost. Check Wi-Fi and try again.'));x.send(f);
     });
   }
   document.getElementById('fill').style.width='100%';
   document.getElementById('st').textContent='Sent '+picked.length+' file(s) successfully!';
-  picked=[];fi.value='';sb.textContent='Select More Files';sb.disabled=false;
+  picked=[];fi.value='';sb.textContent='Select More Files';
+  } catch(e) {
+    status.textContent=e.message || 'Transfer interrupted. Check Wi-Fi and try again.';
+  } finally {
+    fi.disabled=false;sb.disabled=!picked.length;
+  }
 }
 async function loadShared(){
   try{
@@ -184,7 +186,23 @@ async function loadShared(){
     el.innerHTML=arr.map(function(f){return '<div class="item"><span class="name">'+f.name.replace(/</g,'&lt;')+'</span><a class="dl" href="/download?id='+encodeURIComponent(f.id)+'" download>Save</a></div>';}).join('');
   }catch(e){}
 }
-loadShared();setInterval(loadShared,3000);
+async function loadPeers(){
+  const box=document.getElementById('peers');
+  try{
+    const r=await fetch('/api/devices',{cache:'no-store'});
+    const data=await r.json();
+    box.textContent='';
+    for(const d of data.devices){
+      const link=document.createElement('a');
+      link.href='http://'+d.ip+':'+d.port+'/';
+      link.className='item';link.style.color='#38bdf8';
+      link.textContent='Open '+d.name+' • '+d.ip;
+      box.appendChild(link);
+    }
+    if(!data.devices.length) box.textContent='No other PC Drop devices found.';
+  }catch(e){box.textContent='Check the Wi-Fi connection.';}
+}
+loadShared();loadPeers();setInterval(loadShared,3000);setInterval(loadPeers,3000);
 </script></body></html>"""
     }
 }

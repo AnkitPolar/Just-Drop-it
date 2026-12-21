@@ -8,6 +8,7 @@ mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hic
 echo "[2/4] Building Linux binary with PyInstaller..."
 pyinstaller --clean --noconfirm --onedir --windowed \
   --add-data "icon.ico:." \
+  --add-data "desktop_assets:desktop_assets" \
   --collect-all customtkinter \
   --collect-all tkinterdnd2 \
   --hidden-import PIL._tkinter_finder \

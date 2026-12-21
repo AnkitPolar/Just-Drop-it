@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="progress_percent">%1$d%%</string>
+    <plurals name="sharing_files">
+        <item quantity="one">%1$d file shared via browser  ·  Manage</item>
+        <item quantity="other">%1$d files shared via browser  ·  Manage</item>
+    </plurals>
+    <string name="no_port_available">No available port (8000–8019). Close other servers and reopen PC Drop.</string>
+</resources>

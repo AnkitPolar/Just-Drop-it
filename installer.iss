@@ -1,7 +1,10 @@
 #define MyAppName "PC Drop"
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "PC Drop"
 #define MyAppExeName "PC Drop.exe"
+#ifndef BinaryDir
+  #define BinaryDir "dist"
+#endif
 
 [Setup]
 AppId={{9F4C2A1E-7B34-4D89-B2E1-5C8F90A14E22}
@@ -30,7 +33,7 @@ Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription
 Name: "firewall"; Description: "Allow PC Drop through Windows Firewall (for Wi-Fi & Hotspot sharing)"; GroupDescription: "Network:"
 
 [Files]
-Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinaryDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -38,8 +41,8 @@ Name: "{autoprograms}\{#MyAppName}\Uninstall {#MyAppName}"; Filename: "{uninstal
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""PC Drop HTTP"" dir=in action=allow protocol=TCP localport=8000-8019"; Flags: runhidden; Tasks: firewall
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""PC Drop Discovery"" dir=in action=allow protocol=UDP localport=53318"; Flags: runhidden; Tasks: firewall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""PC Drop HTTP"" dir=in action=allow protocol=TCP localport=8000-8019 program=""{app}\{#MyAppExeName}"" remoteip=localsubnet"; Flags: runhidden; Tasks: firewall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""PC Drop Discovery"" dir=in action=allow protocol=UDP localport=53318 program=""{app}\{#MyAppExeName}"" remoteip=localsubnet"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

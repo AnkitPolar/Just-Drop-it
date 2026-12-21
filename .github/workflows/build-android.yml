@@ -2,16 +2,11 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'Release tag to attach APK to (e.g. v1.2.1)'
-        required: false
-        default: ''
   release:
     types: [published]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-apk:
@@ -35,29 +30,15 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build PC_Drop-Android.apk
+      - name: Run tests and build the development APK
         working-directory: android
         run: |
-          gradle assembleDebug --stacktrace --no-daemon
+          gradle testDebugUnitTest assembleDebug --stacktrace --no-daemon
           mkdir -p ../Output
-          cp app/build/outputs/apk/debug/app-debug.apk ../Output/PC_Drop-Android.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../Output/PC_Drop-Android-debug.apk
 
       - name: Upload APK as workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PC_Drop-Android-APK
-          path: Output/PC_Drop-Android.apk
-
-      - name: Attach APK to GitHub Release
-        if: github.event_name == 'release' || inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" Output/PC_Drop-Android.apk --clobber
-          else
-            gh release create "$TAG" Output/PC_Drop-Android.apk \
-              --title "PC Drop $TAG" \
-              --generate-notes
-          fi
+          name: PC_Drop-Android-debug
+          path: Output/PC_Drop-Android-debug.apk

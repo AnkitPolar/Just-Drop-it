@@ -6,7 +6,11 @@
 
 Send files directly between Android phones, Windows PCs and Linux computers on a shared local network. A browser can join by QR code or address, including on iPhone and iPad.
 
-[Download the latest release](https://github.com/AnkitPolar/Just-Drop-it/releases/latest) · [License](LICENSE)
+[Download the latest release](https://github.com/AnkitPolar/Just-Drop-it/releases/latest) · [Transfer walkthrough](#transfer-files) · [Browser sharing](#browser-access-and-privacy) · [Troubleshooting](#device-missing) · [License](LICENSE)
+
+![Just Drop it on Windows showing a nearby computer and phone and an incoming photo archive](docs/screenshots/nearby.png)
+
+*Desktop screenshots use example devices and addresses. Use the pairing code, IP address and QR code shown in your own app.*
 
 ## Choose a download
 
@@ -25,12 +29,30 @@ Just Drop it was previously called PC Drop. Android 1.3.0 users can install the 
 
 ## Transfer files
 
-1. Connect both devices to the same Wi-Fi or hotspot and open Just Drop it.
-2. On Android, tap **Send files** under a nearby device. On desktop, drop files or folders into the window and click **Send** beside the receiving device.
-3. Compare the pairing code on the sender with **Pair** on the receiving device. Confirm only if all three groups match. Update both apps to 2.1 or later for direct sending.
-4. Review the incoming files and accept the transfer. On Android, uncheck unwanted files. On desktop, use **Skip**.
-5. In **Transfers**, use **Pause** or **Resume** on the sender. Desktop pauses the batch and Android pauses the selected file. Use **Cancel** beside an individual file. Desktop opens the file list automatically for batches. **Details** reopens it and **Cancel all** stops the batch. Completed files stay saved.
-6. On Android, received files go to **Downloads/Just Drop it**. On desktop, **Open folder** opens your configured save location. The settings gear lets you change it.
+### 1. Pick files and a nearby device
+
+Open Just Drop it **2.1 or later on both devices** and connect them to the same Wi-Fi or hotspot. Look for the other device under **Nearby devices**.
+
+- **Windows and Linux** — Drop files or folders into the window, or use **Add files** and **Add folder**. Remove anything you don't want to send with **×**, then click **Send** beside the receiver.
+- **Android** — Tap **Send files** under the receiving device and choose files in the Android picker.
+
+![Desktop with two files selected and Send buttons beside the available devices](docs/screenshots/compact.png)
+
+### 2. Compare codes and accept
+
+On the sender, compare the code in the prompt with **Pair** under the receiving device's name. Confirm only if all three groups match. If they differ, cancel and check which device you selected.
+
+On the receiver, check the sender and filenames. On desktop, **Change** picks a destination and **Skip** excludes a file. On Android, uncheck unwanted files. Select **Accept** to start.
+
+<img src="docs/screenshots/approval.png" width="550" alt="Encrypted transfer request with the filename, save folder, Skip, Change, Accept and Decline controls">
+
+### 3. Manage the transfer
+
+On desktop, **Details** reopens the file list. **Pause** stops the batch until you choose **Resume**. **Cancel** beside a file skips just that file, while **Cancel all** stops the remaining batch. Android lets you pause or cancel individual outgoing files.
+
+<img src="docs/screenshots/batch.png" width="520" alt="A video is sending while a PDF is queued. Each has its own Cancel button and the batch has Pause and Cancel all.">
+
+Completed files stay saved. Choose **Open folder** on desktop or look in **Downloads/Just Drop it** on Android.
 
 ### During a transfer
 
@@ -43,11 +65,25 @@ Just Drop it was previously called PC Drop. Android 1.3.0 users can install the 
 
 Use **QR & link** to open a sharing page on another device. On desktop, **Send via QR** offers a specific selection. On Android, only files explicitly selected for browser sharing are available to download. Use **Manage** and **Stop sharing** to remove them.
 
+<img src="docs/screenshots/qr.png" width="350" alt="Example browser sharing dialog with a QR code, local address and Copy link button">
+
+> **Scan the code on your device.** The example above does not connect to your app.
+
 Direct sends use TLS with a receiver certificate verified by the pairing code. A fresh code is generated when the receiver starts. Discovery, QR links, browser uploads, **Browse** and browser downloads use the local network without encryption. Use them only on trusted networks.
 
 Desktop folder sharing is off by default. To allow nearby users to browse and download your files, turn on **Settings → Share save folder**. Leave **Allow browsing all drives** off to limit access to that folder. Incoming uploads still require approval.
 
-Discovery finds compatible receivers running the app and connected browser clients. If the device is missing, try **Connect by IP** on desktop or scan the QR code. Check guest-network isolation, VPN routing, and firewall access to UDP 53318 and TCP 8000–8039 on the local network.
+<img src="docs/screenshots/settings.png" width="480" alt="Desktop settings with save folder selection, Share save folder and Allow browsing all drives switched off">
+
+## Device missing?
+
+Discovery lists devices running Just Drop it and connected browser clients. If a device is missing, open the app on both devices and check that they are on the same network.
+
+On desktop, choose **Connect by IP** and enter the address and port displayed on the receiving device. Choose **Send files** for a paired transfer or **Open in browser** for the unencrypted sharing page.
+
+<img src="docs/screenshots/ip.png" width="440" alt="Connect by IP dialog with an address and port field and separate send and browser actions">
+
+If you still cannot connect, check guest-network isolation, VPN routing and firewall access to UDP 53318 and TCP 8000–8039 on the local network.
 
 ## Build and test
 

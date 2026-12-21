@@ -8,6 +8,8 @@ build() {
     local target="$1" abi="$2" compiler="$3" key
     key="CARGO_TARGET_${target^^}_LINKER"
     export "${key//-/_}=$bin/${compiler}26-clang"
+    export "CC_${target//-/_}=$bin/${compiler}26-clang"
+    export "AR_${target//-/_}=$bin/llvm-ar"
     rustup target add "$target"
     cargo build --release --target "$target"
     install -Dm644 "target/$target/release/libjustdrop.so" "$out/$abi/libjustdrop.so"

@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(home)
         if (!canWrite()) writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         for (port in 8000..8019) {
-            val candidate = LocalServer(Peer.local(deviceName, port), storage::save, ::approve, ::report)
+            val candidate = LocalServer(Peer.local(deviceName, port), storage::save, ::approve, ::report, icon = { assets.open("brand.png") })
             try {
                 candidate.start(60_000, true)
                 server = candidate
@@ -109,7 +109,7 @@ class MainActivity : AppCompatActivity() {
     private fun help() {
         MaterialAlertDialogBuilder(this)
             .setTitle("How to share files")
-            .setMessage("Connect both devices to the same Wi-Fi or hotspot. Keep PC Drop open on both.\n\n" +
+            .setMessage("Connect both devices to the same Wi-Fi or hotspot. Keep Just Drop it open on both.\n\n" +
                 "Send files\nChoose a nearby device, pick files and accept on the other screen.\n\n" +
                 "Browse\nOpen the other device’s sharing page in your browser.\n\n" +
                 "QR & link\nUse this for a device without the app. Files you choose there are available to anyone on this network until you stop sharing.")
@@ -129,7 +129,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun downloads() {
         runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
-            .onFailure { notice("Open Downloads/PC Drop in your file manager.") }
+            .onFailure { notice("Open Downloads/Just Drop it in your file manager.") }
     }
 
     private fun share(files: List<SharedFile>) {
@@ -144,7 +144,7 @@ class MainActivity : AppCompatActivity() {
         val sheet = BottomSheetDialog(this)
         val content = BrowserPanel(this, sheet::dismiss, {
             if (link.isNotEmpty()) {
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PC Drop", link))
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Just Drop it", link))
                 if (Build.VERSION.SDK_INT < 33) notice("Link copied")
             }
         }, {
@@ -175,14 +175,14 @@ class MainActivity : AppCompatActivity() {
             notice("Allow storage access to receive files.")
             return@runOnUiThread
         }
-        val names = files.joinToString("\n", limit = 10) { it.name.take(100) }
         val size = Formatter.formatFileSize(this, files.sumOf { it.size })
         val title = if (files.size == 1) "Receive a file?" else "Receive ${files.size} files?"
         val sender = server?.peers?.find { it.ip == ip }?.let { "${it.name} ($ip)" } ?: ip
         val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle(title)
-            .setMessage("From $sender\n$size  ·  Downloads/PC Drop\n\n$names")
-            .setPositiveButton("Accept") { _, _ -> decide(true) }
+            .setTitle("$title\n$sender · $size")
+            .setMultiChoiceItems(files.map { it.name.take(120) }.toTypedArray(),
+                BooleanArray(files.size) { true }) { _, index, checked -> files[index].skip = !checked }
+            .setPositiveButton("Accept") { _, _ -> decide(files.any { !it.skip }) }
             .setNegativeButton("Decline") { _, _ -> decide(false) }
             .setOnCancelListener { decide(false) }.show()
         val timeout = Runnable { if (dialog.isShowing) dialog.cancel() }
@@ -195,7 +195,7 @@ class MainActivity : AppCompatActivity() {
         val local = server ?: return
         val wifi = applicationContext.getSystemService(WifiManager::class.java)
         multicast = runCatching {
-            wifi?.createMulticastLock("PC Drop")?.apply { acquire() }
+            wifi?.createMulticastLock("Just Drop it")?.apply { acquire() }
         }.getOrNull()
         lateinit var service: LanDiscovery
         service = LanDiscovery(local.self) { ip, peers, available ->

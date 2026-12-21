@@ -315,7 +315,7 @@ def load_upload_dir():
             pass
     if platform.system() == "Windows" and os.path.isdir(r"E:\Movies"):
         return r"E:\Movies"
-    fallback = os.path.join(os.path.expanduser("~"), "Downloads", "PC Drop")
+    fallback = os.path.join(os.path.expanduser("~"), "Downloads", "Just Drop it")
     try:
         os.makedirs(fallback, exist_ok=True)
         return fallback
@@ -755,7 +755,7 @@ def send_pc_notification(title, message):
                     f"$textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_title}')) > $null;"
                     f"$textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_msg}')) > $null;"
                     "$toast = [Windows.UI.Notifications.ToastNotification]::new($template);"
-                    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PC Drop').Show($toast);"
+                    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Just Drop it').Show($toast);"
                 )
                 subprocess.run(
                     ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
@@ -768,7 +768,7 @@ def send_pc_notification(title, message):
                 pass
         elif system == "Linux" and shutil.which("notify-send"):
             try:
-                cmd = ["notify-send", "-a", "PC Drop"]
+                cmd = ["notify-send", "-a", "Just Drop it"]
                 png_bytes = get_web_icon_png()
                 if png_bytes:
                     cache_dir = os.path.join(os.path.expanduser("~"), ".cache")
@@ -1449,7 +1449,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, selected_path
             final_map,
             state="done",
         )
-        send_pc_notification("PC Drop — Sent Successfully", f"Sent {len(done_items)} file(s) to {target_name}")
+        send_pc_notification("Just Drop it — Sent Successfully", f"Sent {len(done_items)} file(s) to {target_name}")
         if on_finish:
             on_finish(True, f"Sent {len(done_items)} file(s) to {target_name}!")
     except Exception as e:
@@ -1557,7 +1557,7 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
             {"0": (1.0, "Done")},
             state="done",
         )
-        send_pc_notification("PC Drop — Download Complete", f"{safe_name} saved to {dest_dir}")
+        send_pc_notification("Just Drop it — Download Complete", f"{safe_name} saved to {dest_dir}")
     except Exception as e:
         try:
             if os.path.exists(dest_part):
@@ -1571,13 +1571,13 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
 FALLBACK_PD_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
   <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs>
   <rect width="192" height="192" rx="42" fill="#11131c"/>
-  <text x="96" y="126" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="94" font-weight="800" fill="url(#g)">Pd</text>
+  <text x="96" y="126" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="94" font-weight="800" fill="url(#g)">JD</text>
 </svg>"""
 
 
 MANIFEST_JSON = """{
-  "name": "PC Drop — Local File Transfer",
-  "short_name": "PC Drop",
+  "name": "Just Drop it — Local File Transfer",
+  "short_name": "Just Drop it",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#11131c",
@@ -1603,7 +1603,7 @@ APP_HTML = r"""<!DOCTYPE html>
   <link rel="icon" type="image/png" href="/icon.png">
   <link rel="apple-touch-icon" href="/icon.png">
   <link rel="manifest" href="/manifest.json">
-  <title>PC Drop</title>
+  <title>Just Drop it</title>
   <style>
     :root {
       color-scheme: dark;
@@ -1946,7 +1946,7 @@ APP_HTML = r"""<!DOCTYPE html>
     <div class="header">
       <div class="brand-row">
         <img class="brand-icon" src="/icon.png" alt="Pd">
-        <h1>PC Drop</h1>
+        <h1>Just Drop it</h1>
       </div>
       <p>Send files or folders to PC, iPhone, iPad, or Android</p>
     </div>
@@ -2316,7 +2316,7 @@ APP_HTML = r"""<!DOCTYPE html>
 
       const a = document.createElement('a');
       a.href = `${prefix}/download_zip?offer_id=${encodeURIComponent(offer.offer_id)}`;
-      a.download = `PC_Drop_files.zip`;
+      a.download = `Just_Drop_it_files.zip`;
       a.style.display = 'none';
       document.body.appendChild(a);
       a.click();
@@ -2452,7 +2452,7 @@ APP_HTML = r"""<!DOCTYPE html>
         if (!bgAudio) { bgAudio = new Audio(bgAudioUrl); bgAudio.loop = true; bgAudio.volume = 0.05; }
         bgAudio.play().then(() => {
           if ('mediaSession' in navigator) {
-            navigator.mediaSession.metadata = new MediaMetadata({ title: 'Transferring files...', artist: 'PC Drop', album: 'Local Transfer' });
+            navigator.mediaSession.metadata = new MediaMetadata({ title: 'Transferring files...', artist: 'Just Drop it', album: 'Local Transfer' });
             navigator.mediaSession.playbackState = 'playing';
           }
         }).catch(() => {});
@@ -2478,7 +2478,7 @@ APP_HTML = r"""<!DOCTYPE html>
       } catch (e) {}
       if ('vibrate' in navigator) navigator.vibrate([200, 100, 200]);
       if ('Notification' in window && Notification.permission === 'granted') {
-        try { new Notification('PC Drop — Transfer Complete', { body: `Sent ${count} file${count !== 1 ? 's' : ''} to ${destLabel}.` }); } catch (e) {}
+        try { new Notification('Just Drop it — Transfer Complete', { body: `Sent ${count} file${count !== 1 ? 's' : ''} to ${destLabel}.` }); } catch (e) {}
       }
     }
 
@@ -3152,7 +3152,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
         with offer["lock"]:
             wanted_files = [f for f in offer["files"] if f["status"] != "Cancelled" and not f["cancel_event"].is_set()]
 
-        zip_name = f"PC_Drop_{len(wanted_files)}_files.zip"
+        zip_name = f"Just_Drop_it_{len(wanted_files)}_files.zip"
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
@@ -3209,7 +3209,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             if offer["start_time"] is None:
                 offer["start_time"] = time.time()
 
-        zip_name = f"PC_Drop_{len(wanted_files)}_files.zip"
+        zip_name = f"Just_Drop_it_{len(wanted_files)}_files.zip"
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
@@ -3298,7 +3298,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     all_done,
                     state="done",
                 )
-                send_pc_notification("PC Drop — Sent to Phone", f"Sent {len(done_list)} file(s) to {offer['target_name']}")
+                send_pc_notification("Just Drop it — Sent to Phone", f"Sent {len(done_list)} file(s) to {offer['target_name']}")
 
     def _serve_file_with_range(self, file_path, push_offer=None, push_file=None):
         file_size = os.path.getsize(file_path)
@@ -3446,7 +3446,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                             state="done",
                         )
                         send_pc_notification(
-                            "PC Drop — Sent to Phone",
+                            "Just Drop it — Sent to Phone",
                             f"Sent {len(done_list)} file(s) to {push_offer['target_name']}",
                         )
                     else:
@@ -4086,7 +4086,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             size_mb = total_bytes / 1048576
             file_summary = tracked_files[0]["name"] if len(tracked_files) == 1 else f"{len(tracked_files)} files"
             send_pc_notification(
-                "PC Drop — Incoming Share Request",
+                "Just Drop it — Incoming Share Request",
                 f"{device_name} wants to send {file_summary} ({size_mb:.1f} MB)",
             )
 
@@ -4304,7 +4304,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     state="done",
                 )
                 send_pc_notification(
-                    "PC Drop — Transfer Complete",
+                    "Just Drop it — Transfer Complete",
                     f"Saved {done_count} file(s) ({format_size(tot_all)}) to {target_dir}",
                 )
             else:
@@ -4552,7 +4552,7 @@ def launch_gui():
     else:
         root = ctk.CTk(fg_color=C_BG)
 
-    root.title("PC Drop")
+    root.title("Just Drop it")
     root.geometry("900x620")
     root.minsize(800, 560)
     apply_window_branding(root)
@@ -4594,7 +4594,7 @@ def launch_gui():
 
     brand_txt = ctk.CTkFrame(brand_box, fg_color="transparent")
     brand_txt.pack(side="left", fill="x")
-    ctk.CTkLabel(brand_txt, text="PC Drop", anchor="w", text_color=C_TEXT, font=("Segoe UI", 17, "bold")).pack(anchor="w")
+    ctk.CTkLabel(brand_txt, text="Just Drop it", anchor="w", text_color=C_TEXT, font=("Segoe UI", 17, "bold")).pack(anchor="w")
     ctk.CTkLabel(brand_txt, text=DEVICE_NAME, anchor="w", text_color=C_MUTED, font=("Segoe UI", 11)).pack(anchor="w")
 
     nav_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
@@ -4944,7 +4944,7 @@ def launch_gui():
                 if ok:
                     root.after(0, clear_native_files)
                 else:
-                    root.after(0, lambda: messagebox.showwarning("PC Drop", msg))
+                    root.after(0, lambda: messagebox.showwarning("Just Drop it", msg))
 
             threading.Thread(
                 target=send_files_to_peer_thread,
@@ -4995,7 +4995,7 @@ def launch_gui():
             if not devs:
                 ctk.CTkLabel(
                     peers_scroll,
-                    text="No nearby devices yet.\n\nOpen PC Drop on another PC\nor open the link on your phone.",
+                    text="No nearby devices yet.\n\nOpen Just Drop it on another PC\nor open the link on your phone.",
                     text_color=C_DIM,
                     font=("Segoe UI", 11),
                 ).pack(pady=36)
@@ -5444,4 +5444,4 @@ if __name__ == "__main__":
     except Exception:
         err_root = tk.Tk()
         err_root.withdraw()
-        messagebox.showerror("PC Drop Startup Error", traceback.format_exc())
+        messagebox.showerror("Just Drop it Startup Error", traceback.format_exc())

@@ -45,12 +45,9 @@ internal class HomeView(
         isVerticalScrollBarEnabled = false
         val page = ctx.column().apply { pad(20, 16) }
         val header = ctx.row()
-        val logo = ctx.tile(R.drawable.ic_swap, Color.WHITE, blue).apply {
-            background = ctx.surface(0xFF76B5FF.toInt(), 12, end = 0xFF6552EF.toInt())
-            pad(7)
-        }
+        val logo = ImageView(ctx).apply { setImageResource(R.drawable.brand) }
         header.put(logo, width = 36, height = 36)
-        header.put(ctx.label("PC Drop", 24, ink).apply {
+        header.put(ctx.label("Just Drop it", 24, ink).apply {
             typeface = Typeface.DEFAULT_BOLD
             letterSpacing = -0.035f
         }, start = 10, width = 0, weight = 1f)
@@ -135,7 +132,7 @@ internal class HomeView(
             !serverReady -> context.getString(R.string.no_port_available)
             link.isEmpty() -> "Join Wi-Fi or start a hotspot to find other devices."
             !discovery -> "Use QR & link to connect through a browser."
-            else -> "Open PC Drop on another phone or computer on the same Wi-Fi."
+            else -> "Open Just Drop it on another phone or computer on the same Wi-Fi."
         }
         if (previousLink == link && previousPeers == peers && previousHint == hint) return
         previousLink = link
@@ -158,6 +155,11 @@ internal class HomeView(
         previousPeers = peers
         previousHint = hint
         devices.removeAllViews()
+        if (peers.isNotEmpty()) {
+            devices.alpha = 0.3f
+            devices.translationY = context.dp(7).toFloat()
+            devices.animate().alpha(1f).translationY(0f).setDuration(200).start()
+        }
         count.text = peers.size.toString()
         count.isVisible = peers.isNotEmpty()
         if (peers.isEmpty()) {
@@ -218,6 +220,8 @@ internal class HomeView(
             R.plurals.sharing_files, files.size, files.size)
     }
 
+    private var transferPage = 0
+    private var refreshQueued = false
     fun update(event: TransferUpdate) {
         val old = history.put(event.id, event)
         // Keep the existing rows and scroll position while only the byte count changes.
@@ -227,21 +231,44 @@ internal class HomeView(
                 return
             }
         }
-        val finished = history.filterValues { !it.running }
-        finished.keys.take((finished.size - 5).coerceAtLeast(0)).forEach { history.remove(it) }
-        renderHistory()
+        if (refreshQueued) return
+        refreshQueued = true
+        postOnAnimation {
+            refreshQueued = false
+            val finished = history.filterValues { !it.running }
+            finished.keys.take((finished.size - 5).coerceAtLeast(0)).forEach { history.remove(it) }
+            renderHistory()
+        }
     }
 
-    private fun renderHistory() = with(context) {
+    private fun renderHistory(): Unit = with(context) {
         progressViews.clear()
         activity.removeAllViews()
         if (history.isEmpty()) {
             activity.put(message(R.drawable.ic_swap, "No transfers yet",
-                "Received files go to Downloads/PC Drop."))
+                "Received files go to Downloads/Just Drop it."))
             return@with
         }
         val panel = column().apply { background = surface(card, 20, line); pad(16, 2) }
-        history.values.reversed().sortedByDescending { it.running }.forEachIndexed { i, item ->
+        val rows = history.values.filter { it.running } + history.values.filterNot { it.running }.reversed()
+        val pages = (rows.size + 11) / 12
+        transferPage = transferPage.coerceIn(0, pages - 1)
+        if (pages > 1) {
+            val nav = row()
+            if (transferPage > 0) nav.put(button("Previous", R.drawable.ic_up, {
+                transferPage--
+                renderHistory()
+            }, soft, ink), width = 0, weight = 1f)
+            nav.put(label((transferPage + 1).toString() + " / " + pages, 13, muted).apply {
+                gravity = Gravity.CENTER
+            }, width = 0, weight = 1f)
+            if (transferPage < pages - 1) nav.put(button("Next", R.drawable.ic_down, {
+                transferPage++
+                renderHistory()
+            }, soft, ink), width = 0, weight = 1f)
+            panel.put(nav, top = 8)
+        }
+        rows.drop(transferPage * 12).take(12).forEachIndexed { i, item ->
             if (i != 0) panel.put(View(this).apply { setBackgroundColor(line) }, height = 1)
             val info = row().apply { pad(0, 14) }
             val tint = when {
@@ -262,19 +289,27 @@ internal class HomeView(
             if (item.running && item.percent != null) {
                 val bar = row().apply { background = surface(soft, 2); weightSum = 100f }
                 val fill = View(this).apply { background = surface(blue, 2) }
-                bar.put(fill, width = 0, height = 4, weight = item.percent.toFloat())
+                fill.pivotX = 0f
+                fill.scaleX = item.percent / 100f
+                bar.put(fill, width = 0, height = 4, weight = 100f)
                 lines.put(bar, top = 8, height = 4)
                 val percentage = label("${item.percent}%", 13, blue)
                 info.put(percentage, start = 8)
                 progressViews[item.id] = { percent ->
-                    (fill.layoutParams as LinearLayout.LayoutParams).weight = percent.toFloat()
-                    fill.requestLayout()
+                    fill.animate().scaleX(percent / 100f).setDuration(110).start()
                     percentage.text = resources.getString(R.string.progress_percent, percent)
                 }
             } else if (!item.running && !item.failed) info.put(ImageView(this).apply {
                 setImageResource(R.drawable.ic_check)
                 setColorFilter(green)
             }, start = 8, width = 20, height = 20)
+            if (item.running && item.cancel != null) {
+                info.put(label("Cancel", 13, Palette.red, true).apply {
+                    gravity = Gravity.CENTER
+                    contentDescription = "Cancel ${item.title}"
+                    action(surface(0xFF392330.toInt(), 13), item.cancel)
+                }, start = 8, width = 66, height = 48)
+            }
             panel.put(info)
         }
         activity.put(panel)

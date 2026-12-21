@@ -79,7 +79,7 @@ class LanDiscovery(
     private val hello = self.json().put("query", true).toString().toByteArray()
     private val reply = self.json().toString().toByteArray()
 
-    fun start() = thread(name = "PC Drop discovery", isDaemon = true) {
+    fun start() = thread(name = "Just Drop it discovery", isDaemon = true) {
         while (!stopped) {
             var ip: String? = null
             try {

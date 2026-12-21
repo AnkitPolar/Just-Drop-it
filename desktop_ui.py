@@ -228,8 +228,12 @@ class Transfers:
         self.window = None
         self.rows = {}
         self.batches = {}
+        self.pages = {}
+        self.targets = {}
         self.current = None
         self.last_progress = 0
+        self.target = 0
+        self.animating = False
         head = frame(parent)
         head.pack(fill="x", pady=(14, 8))
         label(head, "Transfers", 19, INK, True).pack(side="left")
@@ -239,7 +243,7 @@ class Transfers:
         self.icon = tile(box, "swap", MUTED, SOFT)
         self.icon.pack(side="left", padx=(18, 14), pady=17)
         self.details = button(box, "Details", self.show, "history", "soft", 100, 34)
-        self.stop = button(box, "Cancel", self.cancel_main, None, "danger", 76, 34)
+        self.stop = button(box, "Cancel", self.cancel_main, None, "danger", 96, 34)
         self.summary = frame(box)
         self.summary.pack(side="left", expand=True, fill="x", padx=(0, 16))
         self.name = label(self.summary, "No transfers yet", 15, INK, True)
@@ -297,6 +301,10 @@ class Transfers:
             self.changed = set()
         if current != self.current:
             self.current = current
+            self.stop.configure(text="Cancel all" if len(entry["files"]) > 1 else "Cancel")
+            self.bar.set(0)
+            if len(entry["files"]) > 1 and entry["state"] == "active":
+                self.show()
             changed.add(current)
             self.details.pack(side="right", padx=(8, 16), before=self.summary)
             self.last_progress = 0
@@ -327,17 +335,47 @@ class Transfers:
                 color, fill, icon = RED, "#36212d", "alert"
         self.icon.configure(image=image(icon, 22, color), fg_color=fill)
         self.last_progress = entry["percent"]
-        self.bar.set(self.last_progress)
+        self.target = self.last_progress
+        if state == "active" and not self.animating:
+            self._animate()
+
+    def _animate(self):
+        delta = self.target - self.bar.get()
+        self.animating = abs(delta) > .001 and bool(self.bar.winfo_manager())
+        if self.animating:
+            self.bar.set(self.bar.get() + .25 * delta)
+            self.root.after(16, self._animate)
+        else:
+            self.bar.set(self.target)
 
     def show(self):
         if self.window and self.window.winfo_exists():
             self.window.lift()
             return
         self.window = dialog(self.root, "Transfer details", 640, 500, self.branding)
-        label(self.window, "Transfers", 22, INK, True).pack(anchor="w", padx=22, pady=18)
+        head = frame(self.window)
+        head.pack(fill="x", padx=22, pady=18)
+        label(head, "", image=image("logo", 30)).pack(side="left", padx=(0, 10))
+        label(head, "Transfers", 22, INK, True).pack(side="left")
         self.list = scroll(self.window, BG)
         self.list.pack(fill="both", expand=True, padx=(18, 10), pady=(0, 18))
         self._render_details(set(), rebuild=True)
+
+    def _page(self, key, offset):
+        self.pages[key] = offset
+        self._render_details(set(), rebuild=True)
+
+    def _smooth_rows(self):
+        for bar, target in list(self.targets.items()):
+            if not bar.winfo_exists():
+                self.targets.pop(bar, None)
+                continue
+            gap = target - bar.get()
+            bar.set(target if abs(gap) < .001 else bar.get() + gap * .28)
+            if abs(gap) < .001:
+                self.targets.pop(bar, None)
+        if self.targets:
+            self.root.after(16, self._smooth_rows)
 
     def _render_details(self, changed, rebuild=False):
         with self.lock:
@@ -346,11 +384,14 @@ class Transfers:
             snapshots = {key: dict(self.items[key], updates=self.items[key]["updates"].copy())
                          for key in keys if rebuild or key in changed}
         if rebuild:
+            self.pages = {key: self.pages.get(key, 0) for key in keys}
             self.batches.clear()
             self.rows.clear()
             for child in self.list.winfo_children():
                 child.destroy()
         for key, item in snapshots.items():
+            offset = self.pages.get(key, 0)
+            visible = item["files"][offset:offset + 12]
             if rebuild:
                 box = frame(self.list, CARD, 16, True)
                 box.pack(fill="x", pady=(0, 10))
@@ -361,7 +402,17 @@ class Transfers:
                 summary = label(header, "", 14, BLUE, True, wraplength=430, justify="left")
                 summary.pack(side="left")
                 self.batches[key] = summary, stop
-                for f in item["files"]:
+                if len(item["files"]) > 12:
+                    nav = frame(box)
+                    nav.pack(fill="x", padx=14, pady=(0, 10))
+                    label(nav, f"{offset + 1}–{offset + len(visible)} of {len(item['files'])}", 13, MUTED).pack(side="left")
+                    if offset + 12 < len(item["files"]):
+                        button(nav, "Next", lambda k=key, pos=offset: self._page(k, pos + 12),
+                               width=74, height=30).pack(side="right")
+                    if offset:
+                        button(nav, "Previous", lambda k=key, pos=offset: self._page(k, pos - 12),
+                               width=86, height=30).pack(side="right", padx=8)
+                for f in visible:
                     fid = str(f["key"])
                     row = frame(box, SOFT, 12)
                     row.pack(fill="x", padx=12, pady=(0, 10))
@@ -384,7 +435,7 @@ class Transfers:
             finished = item["state"] != "active"
             if finished:
                 stop.pack_forget()
-            for f in item["files"]:
+            for f in visible:
                 fid = str(f["key"])
                 pct, text = item["updates"].get(fid, (0, f.get("status", "Queued")))
                 note, bar, cancel = self.rows[key, fid]
@@ -396,4 +447,11 @@ class Transfers:
                 if note.cget("text") != text or finished:
                     note.configure(text=text, text_color=color)
                     bar.configure(progress_color=color)
-                bar.set(pct or 0)
+                if finished or color != BLUE:
+                    self.targets.pop(bar, None)
+                    bar.set(pct or 0)
+                elif pct and pct != bar.get():
+                    start = not self.targets
+                    self.targets[bar] = pct
+                    if start:
+                        self._smooth_rows()

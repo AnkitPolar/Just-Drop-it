@@ -70,6 +70,36 @@ class TransferTest {
         assertTrue(events.last().failed)
     }
 
+    @Test fun cancelOneFromEitherEndAndKeepNextFile() {
+        for (atSender in listOf(true, false)) {
+            val received = mutableListOf<String>()
+            val updates = mutableListOf<TransferUpdate>()
+            val cancelFirst: (TransferUpdate) -> Unit = { event ->
+                if (event.title == "first.bin" && event.percent != null) event.cancel?.invoke()
+            }
+            val receiver = LocalServer(Peer.local("Receiver", 0), { file, stream ->
+                copyExactly(stream, ByteArrayOutputStream(), file.size)
+                received.add(file.name)
+            }, { _, _, accept -> accept(true) }, { if (!atSender) cancelFirst(it) }, "127.0.0.1")
+            receiver.start()
+            try {
+                val files = listOf(
+                    SharedFile("0", "first.bin", 4194304) { ByteArray(4194304).inputStream() },
+                    SharedFile("1", "second.bin", 9) { ByteArray(9).inputStream() }
+                )
+                PeerSender(receiver.self.copy(ip = "127.0.0.1", port = receiver.listeningPort)) {
+                    updates.add(it)
+                    if (atSender) cancelFirst(it)
+                }.send("Sender", files)
+                assertEquals(listOf("second.bin"), received)
+                assertTrue(updates.any { it.title == "first.bin" && it.detail == "Cancelled" })
+                assertFalse(updates.last().failed)
+            } finally {
+                receiver.stop()
+            }
+        }
+    }
+
     @Test fun twoPhonesTransferOverHttp() {
         val received = mutableMapOf<String, ByteArray>()
         val receiver = LocalServer(Peer.local("Receiver", 0), { file, input ->

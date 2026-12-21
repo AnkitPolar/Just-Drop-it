@@ -14,7 +14,8 @@ internal class LocalServer(
     private val save: (IncomingFile, InputStream) -> Unit,
     private val approve: (String, List<IncomingFile>, (Boolean) -> Unit) -> Unit,
     private val onLog: (TransferUpdate) -> Unit,
-    host: String? = null
+    host: String? = null,
+    private val icon: (() -> InputStream)? = null
 ) : NanoHTTPD(host, self.port) {
     private val transfers = IncomingTransfers()
     @Volatile var sharedFiles = emptyList<SharedFile>()
@@ -35,6 +36,9 @@ internal class LocalServer(
             when {
                 uri == "/" && session.method == Method.GET ->
                     newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", WEB_HTML)
+
+                uri == "/icon.png" && icon != null ->
+                    newChunkedResponse(Response.Status.OK, "image/png", icon.invoke())
 
                 uri == "/api/device" -> json(self.json())
 
@@ -68,7 +72,10 @@ internal class LocalServer(
                     val bytes = ByteArray(length.toInt())
                     DataInputStream(session.inputStream).readFully(bytes)
                     val (id, files) = transfers.request(ip, JSONObject(String(bytes, Charsets.UTF_8)))
-                    approve(ip, files) { accepted -> transfers.decide(id, accepted) }
+                    approve(ip, files) { accepted ->
+                        if (accepted) files.filter { it.skip }.forEach { transfers.cancel(id, ip, it.name) }
+                        transfers.decide(id, accepted)
+                    }
                     json(JSONObject().put("mode", "stream").put("session_id", id).put("status", "pending"))
                 }
 
@@ -79,18 +86,31 @@ internal class LocalServer(
                     json(JSONObject().put("ok", true))
                 }
 
+                uri == "/status" && transfers.cancelled(sid, ip, name.orEmpty()) ->
+                    newFixedLengthResponse(Response.Status.GONE, MIME_PLAINTEXT, "FILE_CANCELLED")
+
                 uri == "/upload" && post -> {
                     val file = IncomingFile(name.orEmpty(), length)
+                    if (transfers.cancelled(sid, ip, file.name)) {
+                        return newFixedLengthResponse(Response.Status.GONE, MIME_PLAINTEXT, "FILE_CANCELLED")
+                            .apply { closeConnection(true) }
+                    }
                     if (!transfers.claim(sid, ip, file)) {
                         return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT,
                             "Transfer not approved").apply { closeConnection(true) }
                     }
-                    val transfer = Transfer(file.name.substringAfterLast('/'), file.size, onLog, receiving = true)
+                    val transfer = Transfer(file.name.substringAfterLast('/'), file.size, onLog, receiving = true) { transfers.cancel(sid, ip, file.name) }
                     transfer.start("Receiving from $ip")
                     try {
-                        save(file, transfer.track(session.inputStream))
-                        transfer.finish("Saved to Downloads/PC Drop")
+                        save(file, transfer.track(session.inputStream) { transfers.cancelled(sid, ip, file.name) })
+                        transfers.complete(sid)
+                        transfer.finish("Saved to Downloads/Just Drop it")
                     } catch (e: Exception) {
+                        if (transfers.cancelled(sid, ip, file.name)) {
+                            transfer.finish("Cancelled", failed = true)
+                            return newFixedLengthResponse(Response.Status.GONE, MIME_PLAINTEXT, "FILE_CANCELLED")
+                                .apply { closeConnection(true) }
+                        }
                         transfer.finish("Could not save the file. Check storage and Wi-Fi.", failed = true)
                         throw e
                     }
@@ -110,7 +130,7 @@ internal class LocalServer(
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><title>PC Drop Mobile</title>
+<link rel="icon" href="/icon.png"><meta name="color-scheme" content="dark"><title>Just Drop it Mobile</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#09090b;color:#f4f4f5;padding:16px;display:flex;justify-content:center}
@@ -125,15 +145,16 @@ p{color:#a1a1aa;font-size:.82rem;text-align:center;margin-bottom:16px}
 .name{font-size:.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .dl{background:#10b981;color:#fff;text-decoration:none;padding:6px 12px;border-radius:9px;font-size:.78rem;font-weight:600}
 .bar{height:6px;background:#1a1a20;border-radius:99px;overflow:hidden;margin-top:10px;display:none}
-.fill{height:100%;width:0%;background:#38bdf8}
+.fill{height:100%;width:0%;background:#38bdf8;transition:width .12s linear}
 .st{text-align:center;font-size:.8rem;color:#38bdf8;margin-top:8px}
 </style></head><body><div class="card">
-<h1>PC Drop</h1><p>Direct Phone ↔ Phone Transfer (No PC)</p>
+<h1><img src="/icon.png" width="36" height="36" style="vertical-align:middle;margin-right:9px">Just Drop it</h1><p>Direct Phone ↔ Phone Transfer (No PC)</p>
 <div class="box" onclick="document.getElementById('fi').click()">
 <b>Tap to send files to this phone</b><br><small style="color:#a1a1aa">Works on iPhone, iPad &amp; Android</small>
 <input id="fi" type="file" multiple hidden>
 </div>
 <button class="btn" id="sb" disabled onclick="sendAll()">Select Files to Send</button>
+<div id="queue"></div>
 <div class="bar" id="bar"><div class="fill" id="fill"></div></div>
 <div class="st" id="st"></div>
 <div class="sec">Files Shared By Host Phone</div>
@@ -144,6 +165,17 @@ let picked=[];const fi=document.getElementById('fi'),sb=document.getElementById(
 fi.onchange=()=>{picked=Array.from(fi.files);sb.disabled=!picked.length;sb.textContent=picked.length?('Send '+picked.length+' File(s)'):'Select Files to Send';};
 async function sendAll(){
   sb.disabled=fi.disabled=true;
+  const queue=document.getElementById('queue');
+  queue.replaceChildren();
+  const items=picked.map(f=>{
+    const item={cancelled:false};
+    const row=document.createElement('div');row.className='item';
+    const label=document.createElement('span');label.className='name';label.textContent=f.name;
+    const cancel=document.createElement('button');cancel.className='dl';cancel.textContent='Cancel';
+    cancel.onclick=()=>{item.cancelled=true;cancel.disabled=true;cancel.textContent='Cancelled';item.x?.abort();};
+    row.append(label,cancel);queue.append(row);item.cancel=cancel;return item;
+  });
+  let sent=0;
   const status=document.getElementById('st');
   try {
   status.textContent='Waiting for approval on the other phone…';
@@ -161,16 +193,23 @@ async function sendAll(){
   document.getElementById('bar').style.display='block';
   for(let i=0;i<picked.length;i++){
     const f=picked[i];document.getElementById('st').textContent='Sending '+f.name+' ('+(i+1)+'/'+picked.length+')...';
+    const item=items[i];
+    const params='?session_id='+encodeURIComponent(sid)+'&filename='+encodeURIComponent(f.name);
+    const cancelRemote=()=>fetch('/cancel_file'+params,{method:'POST'});
+    if(item.cancelled){await cancelRemote();continue;}
     await new Promise((res,rej)=>{
-      const x=new XMLHttpRequest();x.open('POST','/upload?session_id='+sid+'&filename='+encodeURIComponent(f.name),true);
+      const x=item.x=new XMLHttpRequest();x.onabort=()=>res();x.open('POST','/upload?session_id='+sid+'&filename='+encodeURIComponent(f.name),true);
       x.setRequestHeader('Content-Type','application/octet-stream');
       x.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('fill').style.width=((e.loaded/e.total)*100).toFixed(1)+'%';};
-      x.onload=()=>x.status===200?res():rej(Error('Could not save '+f.name+' on the other phone.'));
+      x.onload=()=>{if(x.status===410){item.cancelled=true;res();}else if(x.status===200)res();else rej(Error('Could not save '+f.name));};
       x.onerror=()=>rej(Error('Connection lost. Check Wi-Fi and try again.'));x.send(f);
     });
+    item.cancel.disabled=true;
+    item.cancel.textContent=item.cancelled?'Cancelled':'Sent';
+    if(item.cancelled)await cancelRemote();else sent++;
   }
   document.getElementById('fill').style.width='100%';
-  document.getElementById('st').textContent='Sent '+picked.length+' file(s) successfully!';
+  document.getElementById('st').textContent='Sent '+sent+' of '+picked.length+' files';
   picked=[];fi.value='';sb.textContent='Select More Files';
   } catch(e) {
     status.textContent=e.message || 'Transfer interrupted. Check Wi-Fi and try again.';
@@ -199,7 +238,7 @@ async function loadPeers(){
       link.textContent='Open '+d.name+' • '+d.ip;
       box.appendChild(link);
     }
-    if(!data.devices.length) box.textContent='No other PC Drop devices found.';
+    if(!data.devices.length) box.textContent='No other Just Drop it devices found.';
   }catch(e){box.textContent='Check the Wi-Fi connection.';}
 }
 loadShared();loadPeers();setInterval(loadShared,3000);setInterval(loadPeers,3000);

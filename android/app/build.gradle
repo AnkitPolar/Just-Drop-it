@@ -11,9 +11,9 @@ android {
         applicationId "com.ankitpolar.pcdrop"
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName "1.3.0"
-        manifestPlaceholders = [appLabel: "PC Drop"]
+        versionCode 4
+        versionName "2.0.0"
+        manifestPlaceholders = [appLabel: "Just Drop it"]
     }
 
     buildTypes {
@@ -21,11 +21,16 @@ android {
             if (project.hasProperty("preview")) {
                 applicationIdSuffix ".preview"
                 versionNameSuffix "-preview.1"
-                manifestPlaceholders = [appLabel: "PC Drop Preview"]
+                manifestPlaceholders = [appLabel: "Just Drop it Preview"]
             }
         }
         release {
             minifyEnabled false
+        }
+    }
+    testOptions {
+        unitTests.all {
+            systemProperty "java.library.path", rootProject.projectDir.parentFile.absolutePath
         }
     }
     compileOptions {

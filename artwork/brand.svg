@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<defs>
+  <radialGradient id="night" cx=".24" cy="0" r="1.16"><stop stop-color="#264d79"/><stop offset=".6" stop-color="#101c43"/><stop offset="1" stop-color="#090f29"/></radialGradient>
+  <linearGradient id="mint" x1="0" y1="0" x2=".63" y2="1"><stop stop-color="#cefff2"/><stop offset=".37" stop-color="#4bffd3"/><stop offset="1" stop-color="#03cbe6"/></linearGradient>
+  <linearGradient id="tray" x1=".1" y1="0" x2=".89" y2=".55"><stop stop-color="#38ccff"/><stop offset=".5" stop-color="#3277ff"/><stop offset="1" stop-color="#7642ff"/></linearGradient>
+  <linearGradient id="edge" x1=".1" y1="0" x2=".94" y2="0"><stop stop-color="#b1fbff"/><stop offset="1" stop-color="#bd96ff"/></linearGradient>
+</defs>
+<rect width="256" height="256" rx="64" fill="url(#night)"/>
+<path d="M47 164L64 132Q68 125 75 125H181Q188 125 192 132L209 164V195H47Z" fill="#25318d"/>
+<path d="M45 167L64 131Q68 124 77 124H179Q189 124 193 133L211 167" fill="none" stroke="url(#tray)" stroke-width="9"/>
+<path d="M82 119V61Q82 43 101 43H138L174 79V119L128 161Z" fill="#031b43" opacity=".55" transform="translate(0 6)"/>
+<path d="M85 121V59C85 49 93 41 103 41H140L171 72V121L128 161Z" fill="url(#mint)"/>
+<path d="M140 41V62Q140 72 151 72H171V84L140 72Z" fill="#0ba3c0"/>
+<path d="M140 41V61Q140 72 151 72H171Z" fill="#ecfffc"/>
+<path d="M128 84V126M109 108L128 127L147 108" stroke="#0b264a" stroke-linecap="round" stroke-linejoin="round" stroke-width="12" fill="none"/>
+<path d="M55 90V108M68 69V96M189 89V107M201 101V113" fill="none" stroke="#6fffea" stroke-width="6" stroke-linecap="round"/>
+<path d="M42 167Q42 159 51 159H89Q95 159 100 167L104 175Q108 182 115 182H141Q148 182 152 175L156 167Q161 159 167 159H205Q214 159 214 167V191Q214 212 192 212H64Q42 212 42 191Z" fill="url(#tray)"/>
+<path d="M44 164Q46 160 53 160H88Q95 160 99 167L104 176Q108 183 116 183H140Q148 183 152 176L157 167Q161 160 168 160H204Q210 160 212 164" stroke="url(#edge)" stroke-width="3.5" fill="none"/>
+<circle cx="190" cy="184" r="6" fill="#ebffff"/>
+</svg>

@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build-linux:
-    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'PC_Drop-x86_64.AppImage')
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'Just_Drop_it-x86_64.AppImage')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -34,10 +34,13 @@ jobs:
       - name: Run tests and build the AppImage
         run: |
           source .venv/bin/activate
+          cargo test --locked --manifest-path engine/Cargo.toml
+          cargo build --locked --release --manifest-path engine/Cargo.toml
+          cp engine/target/release/libjustdrop.so .
           python -m unittest discover -s tests -v
           bash build_linux_appimage.sh
-          ./Output/PC_Drop-x86_64.AppImage --appimage-extract > /dev/null
-          test -f squashfs-root/usr/bin/pc-drop/_internal/desktop_assets/desktop.png
+          ./Output/Just_Drop_it-x86_64.AppImage --appimage-extract > /dev/null
+          test -f squashfs-root/usr/bin/just-drop-it/_internal/desktop_assets/desktop.png
 
       - name: Launch the AppImage on a virtual display
         run: bash packaging/linux/smoke-test.sh ./squashfs-root/AppRun
@@ -51,8 +54,8 @@ jobs:
         run: |
           dpkg-deb --info Output/*.deb
           sudo apt-get install -y ./Output/*.deb
-          dpkg-query --show pc-drop
-          bash packaging/linux/smoke-test.sh /usr/bin/pc-drop
+          dpkg-query --show just-drop-it
+          bash packaging/linux/smoke-test.sh /usr/bin/just-drop-it
 
       - name: Install and launch the Arch package in an Arch container
         run: |
@@ -60,14 +63,14 @@ jobs:
             pacman -Qip /packages/*.pkg.tar.zst
             pacman -Syu --noconfirm --needed xorg-server-xvfb xorg-xwininfo ttf-dejavu
             pacman -U --noconfirm /packages/*.pkg.tar.zst
-            pacman -Q pc-drop
-            bash /checks/smoke-test.sh /usr/bin/pc-drop
+            pacman -Q just-drop-it
+            bash /checks/smoke-test.sh /usr/bin/just-drop-it
           '
 
       - name: Upload tested Linux packages
         uses: actions/upload-artifact@v4
         with:
-          name: PC_Drop-Linux
+          name: Just_Drop_it-Linux
           compression-level: 0
           path: |
             Output/*.AppImage

@@ -1,6 +1,8 @@
-pkgname=pc-drop
+pkgname=just-drop-it
 pkgver=@VERSION@
 pkgrel=1
+conflicts=('pc-drop')
+replaces=('pc-drop')
 pkgdesc='Share files with nearby phones and computers over a local network'
 arch=('x86_64')
 url='https://github.com/AnkitPolar/PC-Drop'

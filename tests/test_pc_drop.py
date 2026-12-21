@@ -125,6 +125,34 @@ class DesktopTransferTests(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertEqual((self.dest / path.name).read_text(), "new")
 
+    def test_skip_one_file_does_not_cancel_the_next(self):
+        def approve_some(sid, *args):
+            self.approve(sid, *args)
+            self.receiver["cancel_incoming_single_file"](sid, "first.bin")
+        self.receiver["approval_prompt_callback"] = approve_some
+        files = [self.src / name for name in ("first.bin", "second.bin")]
+        for file in files:
+            file.write_bytes(b"x" * 1048576)
+        result = []
+        self.sender["send_files_to_peer_thread"]("127.0.0.1", self.port, "PC", list(map(str, files)),
+                                                lambda ok, msg: result.append((ok, msg)))
+        self.assertTrue(result[0][0], result)
+        self.assertEqual([p.name for p in self.dest.iterdir()], ["second.bin"])
+
+    def test_cancel_queued_file_keeps_the_rest(self):
+        class Feed:
+            def start(self, key, title, files, stop, cancel):
+                cancel("0")
+
+            def update(self, *args):
+                pass
+        self.sender["transfer_feed"] = Feed()
+        files = [self.src / name for name in ("cancel.bin", "keep.bin")]
+        for f in files:
+            f.write_bytes(b"data")
+        self.sender["send_files_to_peer_thread"]("127.0.0.1", self.port, "PC", list(map(str, files)))
+        self.assertEqual([p.name for p in self.dest.iterdir()], ["keep.bin"])
+
     def test_rejected_transfer(self):
         def decline(sid, *_):
             self.receiver["transfer_sessions"][sid]["status"] = "rejected"

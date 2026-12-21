@@ -169,7 +169,7 @@ def get_web_icon_ico():
 def set_windows_app_id():
     if platform.system() == "Windows":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AnkitPolar.PCDrop.App.1")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AnkitPolar.JustDropIt.App.2")
         except Exception:
             pass
 
@@ -355,7 +355,7 @@ def load_upload_dir():
                 return saved
         except Exception:
             pass
-    fallback = os.path.join(os.path.expanduser("~"), "Downloads", "PC Drop")
+    fallback = os.path.join(os.path.expanduser("~"), "Downloads", "Just Drop it")
     return fallback  # launch_gui creates the folder before starting the server.
 
 
@@ -759,7 +759,7 @@ def send_pc_notification(title, message):
                     f"$textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_title}')) > $null;"
                     f"$textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_msg}')) > $null;"
                     "$toast = [Windows.UI.Notifications.ToastNotification]::new($template);"
-                    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PC Drop').Show($toast);"
+                    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Just Drop it').Show($toast);"
                 )
                 subprocess.run(
                     ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
@@ -772,12 +772,12 @@ def send_pc_notification(title, message):
                 pass
         elif system == "Linux" and shutil.which("notify-send"):
             try:
-                cmd = ["notify-send", "-a", "PC Drop"]
+                cmd = ["notify-send", "-a", "Just Drop it"]
                 png_bytes = get_web_icon_png()
                 if png_bytes:
                     cache_dir = os.path.join(os.path.expanduser("~"), ".cache")
                     os.makedirs(cache_dir, exist_ok=True)
-                    icon_png = os.path.join(cache_dir, "pc_drop_icon.png")
+                    icon_png = os.path.join(cache_dir, "just_drop_it_icon.png")
                     if not os.path.exists(icon_png):
                         with open(icon_png, "wb") as f:
                             f.write(png_bytes)
@@ -1007,440 +1007,87 @@ def create_phone_push_offer(selected_paths, target_client_id=None, target_name="
 
 # ---- NATIVE PC -> PC SENDER ENGINE (FILES + WHOLE FOLDERS) ----
 def send_files_to_peer_thread(target_ip, target_port, target_name, selected_paths, on_finish=None):
-    transfer_id = "send_" + str(uuid.uuid4())[:8]
-    cancel_ev = threading.Event()
-    session_ref = [None]
-
-    expanded = expand_paths_to_entries(selected_paths)
-    items = []
-    for idx, entry in enumerate(expanded):
-        items.append({
-            "key": str(idx),
-            "path": entry["abs"],
-            "name": entry["rel"],
-            "size": entry["size"],
-            "sent": 0,
-            "in_flight": {},
-            "status": "Waiting",
-            "cancel_event": threading.Event(),
-        })
-    if not items:
+    """The Rust worker owns approval, file IO, HTTP streaming and retries."""
+    entries = expand_paths_to_entries(selected_paths)
+    if not entries:
         if on_finish:
             on_finish(False, "Choose at least one available file.")
         return
+    batch = "send_" + str(uuid.uuid4())
+    files = [dict(key=str(i), name=f["rel"], size=f["size"], path=f["abs"], status="Queued")
+             for i, f in enumerate(entries)]
+    counts = [0] * len(files)
+    states = ["Queued"] * len(files)
+    lock = threading.Lock()
+    last = [0.0]
+    start = [None]
+    total = sum(f["size"] for f in files)
+    finished = ("Done", "Cancelled", "Failed")
 
-    sent_lock = threading.Lock()
-    session_sent_completed = [0]
-    start_t_ref = [time.time()]
+    def stop(key=None):
+        with lock:
+            changed = {}
+            for i in (range(len(files)) if key is None else [int(key)]):
+                if states[i] not in finished:
+                    states[i] = "Cancelled"
+                    changed[str(i)] = (0, "Cancelled")
+            if changed:
+                ui_update_transfer(batch, f"Sending to {target_name}", None, changed)
 
-    def item_progress_bytes(it):
-        if it["status"] == "Cancelled":
-            return 0
-        if it["status"] == "Done":
-            return it["size"]
-        return min(it["size"], it["sent"] + sum(it["in_flight"].values()))
+    ui_start_transfer(batch, f"Waiting for {target_name} to accept", files, stop, stop)
+    callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_int)
 
-    def compute_overall():
-        active = [i for i in items if i["status"] != "Cancelled"]
-        tot = sum(i["size"] for i in active)
-        done = sum(item_progress_bytes(i) for i in active)
-        return (done / tot) if tot > 0 else 0.0
-
-    def total_inflight_bytes():
-        return sum(sum(i["in_flight"].values()) for i in items if i["status"] != "Cancelled")
-
-    def cancel_all():
-        cancel_ev.set()
-        with sent_lock:
-            for i in items:
-                if i["status"] != "Done":
-                    i["cancel_event"].set()
-                    i["status"] = "Cancelled"
-                    i["in_flight"].clear()
-        sid = session_ref[0]
-        if sid:
-            def _notify_remote():
-                try:
-                    c = http.client.HTTPConnection(target_ip, target_port, timeout=5)
-                    c.request("POST", "/cancel_session?" + urllib.parse.urlencode({"session_id": sid}))
-                    c.getresponse().read()
-                    c.close()
-                except Exception:
-                    pass
-            threading.Thread(target=_notify_remote, daemon=True).start()
-        f_upd = {
-            i["key"]: (1.0 if i["status"] == "Done" else 0.0, "Done" if i["status"] == "Done" else "Cancelled")
-            for i in items
-        }
-        ui_update_transfer(transfer_id, f"Cancelled send to {target_name}", 0.0, f_upd, state="cancelled")
-
-    def cancel_one_file(key):
-        with sent_lock:
-            target_item = next((i for i in items if i["key"] == str(key)), None)
-            if not target_item or target_item["status"] in ("Done", "Cancelled"):
-                return
-            target_item["cancel_event"].set()
-            target_item["status"] = "Cancelled"
-            target_item["sent"] = 0
-            target_item["in_flight"].clear()
-            all_cancelled = all(i["status"] == "Cancelled" for i in items)
-            pct = compute_overall()
-
-        sid = session_ref[0]
-        if sid:
-            def _notify_remote_file():
-                try:
-                    qs = urllib.parse.urlencode({"session_id": sid, "filename": target_item["name"]})
-                    c = http.client.HTTPConnection(target_ip, target_port, timeout=5)
-                    c.request("POST", "/cancel_file?" + qs)
-                    c.getresponse().read()
-                    c.close()
-                except Exception:
-                    pass
-            threading.Thread(target=_notify_remote_file, daemon=True).start()
-
-        if all_cancelled:
-            cancel_ev.set()
-            ui_update_transfer(transfer_id, f"Cancelled send to {target_name}", 0.0, {str(key): (0.0, "Cancelled")}, state="cancelled")
-        else:
-            ui_update_transfer(
-                transfer_id,
-                f"Sending to {target_name} ({int(pct * 100)}%)",
-                pct,
-                {str(key): (0.0, "Cancelled")},
-                state="active",
-            )
-
-    ui_start_transfer(
-        transfer_id,
-        f"Sending {len(items)} file(s) to {target_name} — waiting for Accept...",
-        [{"key": i["key"], "name": i["name"], "size": i["size"], "status": "Waiting"} for i in items],
-        cancel_all,
-        cancel_file_fn=cancel_one_file,
-    )
+    @callback
+    def notify(i, count, state):
+        with lock:
+            if i == -1:
+                return int(any(s not in finished for s in states))
+            if state == 4:
+                return int(states[i] != "Cancelled")
+            if states[i] == "Cancelled" and state != 1:
+                return 0
+            now = time.monotonic()
+            if start[0] is None:
+                start[0] = now
+            counts[i] = max(counts[i], count)
+            if state == 0 and now - last[0] < .035:
+                return 1
+            last[0] = now
+            states[i] = ("Sending", "Done", "Cancelled", "Failed")[state]
+            sent = sum(counts)
+            speed = sent / max(now - start[0], .1) / 1048576
+            pct = min(1, sent / max(1, total))
+            fraction = 1.0 if state == 1 else counts[i] / max(files[i]["size"], 1)
+            text = states[i] if state else f"{format_size(counts[i])} / {format_size(files[i]['size'])} ({fraction:.0%})"
+            ui_update_transfer(batch, f"Sending to {target_name} ({pct:.0%} • {speed:.1f} MB/s)",
+                               pct, {str(i): (fraction, text)})
+            return 1
 
     try:
-        total_bytes = sum(i["size"] for i in items)
-        req_payload = json.dumps({
-            "device": DEVICE_NAME,
-            "files": [{"name": i["name"], "size": i["size"]} for i in items],
-            "total_bytes": total_bytes,
-        }).encode("utf-8")
-
-        conn = http.client.HTTPConnection(target_ip, target_port, timeout=15)
-        conn.request("POST", "/request_upload", body=req_payload, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        body = resp.read()
-        conn.close()
-        if resp.status != 200:
-            raise RuntimeError(f"Upload request failed (HTTP {resp.status}). Check the address and PC Drop version.")
-        req_data = json.loads(body)
-        stream_upload = req_data.get("mode") == "stream"
-
-        session_id = req_data.get("session_id")
-        session_ref[0] = session_id
-        status = req_data.get("status")
-
-        deadline = time.monotonic() + 120
-        while status == "pending":
-            if time.monotonic() >= deadline:
-                cancel_all()
-                if on_finish:
-                    on_finish(False, f"No approval from {target_name} within two minutes.")
-                return
-            if cancel_ev.is_set():
-                return
-            time.sleep(0.5)
-            c = http.client.HTTPConnection(target_ip, target_port, timeout=10)
-            c.request("GET", "/approval_status?" + urllib.parse.urlencode({"session_id": session_id}))
-            r = c.getresponse()
-            st_data = json.loads(r.read().decode("utf-8", errors="replace"))
-            c.close()
-            status = st_data.get("status", "rejected")
-
-        if cancel_ev.is_set():
-            return
-
-        if status != "approved":
-            f_upd = {i["key"]: (0.0, "Declined") for i in items}
-            ui_update_transfer(transfer_id, f"Declined by {target_name}", 0.0, f_upd, state="cancelled")
-            if on_finish:
-                on_finish(False, f"{target_name} declined the transfer.")
-            return
-
-        global_chunks = []
-        remaining_map = {}
-
-        for item in items:
-            if cancel_ev.is_set():
-                return
-            if item["cancel_event"].is_set():
-                continue
-            if stream_upload:
-                # Android writes the request body directly to Downloads.
-                item["status"] = "Sending"
-                remaining_map[item["key"]] = 1
-                global_chunks.append((item, 0, item["size"]))
-                continue
-            c = http.client.HTTPConnection(target_ip, target_port, timeout=15)
-            c.request(
-                "GET",
-                "/status?" + urllib.parse.urlencode({
-                    "session_id": session_id,
-                    "filename": item["name"],
-                    "total": item["size"],
-                }),
-            )
-            r = c.getresponse()
-            body_txt = r.read().decode("utf-8", errors="replace")
-            c.close()
-
-            if r.status == 410:
-                if "FILE_CANCELLED" in body_txt:
-                    with sent_lock:
-                        item["cancel_event"].set()
-                        item["status"] = "Cancelled"
-                    ui_update_transfer(transfer_id, f"Sending to {target_name}...", compute_overall(), {item["key"]: (0.0, "Skipped")}, state="active")
-                    continue
-                cancel_ev.set()
-                return
-
-            sv = json.loads(body_txt)
-            if sv.get("complete"):
-                item["sent"] = item["size"]
-                item["status"] = "Done"
-                ui_update_transfer(transfer_id, f"Sending to {target_name}...", compute_overall(), {item["key"]: (1.0, "Done")}, state="active")
-                continue
-
-            verified = sv.get("chunks", {})
-            f_chunks = []
-            if item["size"] == 0:
-                f_chunks.append((item, 0, 0))
-            else:
-                for off in range(0, item["size"], CHUNK_SIZE):
-                    end = min(off + CHUNK_SIZE, item["size"])
-                    if verified.get(str(off)) == (end - off):
-                        item["sent"] += (end - off)
-                    else:
-                        f_chunks.append((item, off, end))
-
-            if not f_chunks:
-                ok = _finalize_remote_file(target_ip, target_port, session_id, item["name"], item["size"], cancel_ev, item["cancel_event"])
-                if ok:
-                    item["sent"] = item["size"]
-                    item["status"] = "Done"
-                    ui_update_transfer(transfer_id, f"Sending to {target_name}...", compute_overall(), {item["key"]: (1.0, "Done")}, state="active")
-            else:
-                item["status"] = "Sending"
-                remaining_map[item["key"]] = len(f_chunks)
-                global_chunks.extend(f_chunks)
-
-        start_t_ref[0] = time.time()
-
-        def upload_one_chunk(task):
-            item, off, end = task
-            if cancel_ev.is_set() or item["cancel_event"].is_set():
-                return
-            length = end - off
-            qs = urllib.parse.urlencode({
-                "session_id": session_id,
-                "filename": item["name"],
-                "offset": off,
-                "total": item["size"],
-            })
-
-            # A stream may already be committed if the final reply was lost.
-            attempts = 1 if stream_upload else 5
-            for attempt in range(attempts):
-                if cancel_ev.is_set() or item["cancel_event"].is_set():
-                    return
-                c = None
-                try:
-                    c = http.client.HTTPConnection(target_ip, target_port, timeout=60)
-                    c.putrequest("POST", ("/upload?" if stream_upload else "/upload_chunk?") + qs)
-                    c.putheader("Content-Type", "application/octet-stream")
-                    c.putheader("Content-Length", str(length))
-                    c.endheaders()
-
-                    sent_here = 0
-                    last_push = 0.0
-                    if length > 0:
-                        with open(item["path"], "rb") as f:
-                            f.seek(off)
-                            rem = length
-                            while rem > 0:
-                                if cancel_ev.is_set() or item["cancel_event"].is_set():
-                                    c.close()
-                                    return
-                                buf = f.read(min(STREAM_BUF, rem))
-                                if not buf:
-                                    raise OSError("Source file changed during transfer")
-                                c.send(buf)
-                                rem -= len(buf)
-                                sent_here += len(buf)
-
-                                now = time.time()
-                                if now - last_push >= 0.04:
-                                    last_push = now
-                                    with sent_lock:
-                                        if item["cancel_event"].is_set():
-                                            c.close()
-                                            return
-                                        item["in_flight"][off] = sent_here
-                                        pct = compute_overall()
-                                        f_bytes = item_progress_bytes(item)
-                                        f_pct = f_bytes / item["size"] if item["size"] > 0 else 1.0
-                                        elapsed = max(now - start_t_ref[0], 0.1)
-                                        mbs = ((session_sent_completed[0] + total_inflight_bytes()) / 1048576) / elapsed
-                                        mbps = mbs * 8
-                                    ui_update_transfer(
-                                        transfer_id,
-                                        f"Sending to {target_name} ({int(pct * 100)}% • {mbs:.1f} MB/s / {mbps:.0f} Mbps)",
-                                        pct,
-                                        {item["key"]: (f_pct, f"{format_size(f_bytes)} / {format_size(item['size'])} ({int(f_pct * 100)}%)")},
-                                        state="active",
-                                    )
-
-                    r = c.getresponse()
-                    r_txt = r.read().decode("utf-8", errors="ignore")
-                    c.close()
-                    if r.status == 200:
-                        break
-                    if r.status == 410 and "FILE_CANCELLED" in r_txt:
-                        with sent_lock:
-                            item["cancel_event"].set()
-                            item["status"] = "Cancelled"
-                            item["sent"] = 0
-                            item["in_flight"].clear()
-                            pct = compute_overall()
-                        ui_update_transfer(transfer_id, f"Sending to {target_name} ({int(pct * 100)}%)", pct, {item["key"]: (0.0, "Cancelled")}, state="active")
-                        return
-                    if r.status in (403, 410) or attempt + 1 == attempts:
-                        raise OSError(f"Upload failed (HTTP {r.status}): {r_txt[:120]}")
-                except Exception:
-                    with sent_lock:
-                        item["in_flight"].pop(off, None)
-                    if c:
-                        try:
-                            c.close()
-                        except Exception:
-                            pass
-                    if cancel_ev.is_set() or item["cancel_event"].is_set() or attempt + 1 == attempts:
-                        raise
-                    time.sleep(0.5)
-
-            if cancel_ev.is_set() or item["cancel_event"].is_set():
-                with sent_lock:
-                    item["in_flight"].pop(off, None)
-                return
-
-            should_finalize = False
-            with sent_lock:
-                item["in_flight"].pop(off, None)
-                if item["cancel_event"].is_set():
-                    return
-                session_sent_completed[0] += length
-                item["sent"] = min(item["size"], item["sent"] + length)
-                remaining_map[item["key"]] -= 1
-                if remaining_map[item["key"]] == 0:
-                    should_finalize = True
-
-                elapsed = max(time.time() - start_t_ref[0], 0.1)
-                mbs = ((session_sent_completed[0] + total_inflight_bytes()) / 1048576) / elapsed
-                mbps = mbs * 8
-                pct = compute_overall()
-                f_bytes = item_progress_bytes(item)
-                f_pct = f_bytes / item["size"] if item["size"] > 0 else 1.0
-                ui_update_transfer(
-                    transfer_id,
-                    f"Sending to {target_name} ({int(pct * 100)}% • {mbs:.1f} MB/s / {mbps:.0f} Mbps)",
-                    pct,
-                    {item["key"]: (f_pct, f"{format_size(f_bytes)} / {format_size(item['size'])} ({int(f_pct * 100)}%)")},
-                    state="active",
-                )
-
-            if should_finalize and not cancel_ev.is_set() and not item["cancel_event"].is_set():
-                ok = stream_upload or _finalize_remote_file(
-                    target_ip, target_port, session_id, item["name"], item["size"], cancel_ev, item["cancel_event"])
-                if ok:
-                    with sent_lock:
-                        item["status"] = "Done"
-                        item["sent"] = item["size"]
-                        item["in_flight"].clear()
-                        pct = compute_overall()
-                    ui_update_transfer(
-                        transfer_id,
-                        f"Sending to {target_name} ({int(pct * 100)}%)",
-                        pct,
-                        {item["key"]: (1.0, "Done")},
-                        state="active",
-                    )
-
-        if global_chunks:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1 if stream_upload else min(CONCURRENCY, len(global_chunks))) as pool:
-                futs = [pool.submit(upload_one_chunk, t) for t in global_chunks]
-                for fut in futs:
-                    fut.result()
-
-        done_items = [i for i in items if i["status"] == "Done"]
-        if cancel_ev.is_set() or not done_items:
-            f_upd = {
-                i["key"]: (1.0 if i["status"] == "Done" else 0.0, "Done" if i["status"] == "Done" else "Cancelled")
-                for i in items
-            }
-            ui_update_transfer(transfer_id, "Transfer cancelled", 0.0, f_upd, state="cancelled")
-            return
-
-        elapsed = max(time.time() - start_t_ref[0], 0.1)
-        avg_mbs = (session_sent_completed[0] / 1048576) / elapsed
-        done_bytes = sum(i["size"] for i in done_items)
-        skipped_n = len(items) - len(done_items)
-        extra = f" ({skipped_n} skipped)" if skipped_n else ""
-        final_map = {
-            i["key"]: (1.0 if i["status"] == "Done" else 0.0, "Done" if i["status"] == "Done" else "Cancelled")
-            for i in items
-        }
-        ui_update_transfer(
-            transfer_id,
-            f"Sent {len(done_items)} file(s) to {target_name}{extra} ({format_size(done_bytes)} @ {avg_mbs:.1f} MB/s)",
-            1.0,
-            final_map,
-            state="done",
-        )
-        send_pc_notification("PC Drop — Sent Successfully", f"Sent {len(done_items)} file(s) to {target_name}")
-        if on_finish:
-            on_finish(True, f"Sent {len(done_items)} file(s) to {target_name}!")
-    except Exception as e:
-        if not cancel_ev.is_set():
-            ui_update_transfer(transfer_id, f"Send failed: {str(e)[:40]}", 0.0, {}, state="cancelled")
-            if on_finish:
-                on_finish(False, f"Could not send to {target_name}:\n{e}")
-
-
-def _finalize_remote_file(target_ip, target_port, session_id, filename, total, cancel_ev, file_cancel_ev):
-    qs = urllib.parse.urlencode({"session_id": session_id, "filename": filename, "total": total})
-    for attempt in range(5):
-        if cancel_ev.is_set() or file_cancel_ev.is_set():
-            return False
-        try:
-            c = http.client.HTTPConnection(target_ip, target_port, timeout=60)
-            c.request("POST", "/finalize?" + qs)
-            r = c.getresponse()
-            r_txt = r.read().decode("utf-8", errors="ignore")
-            c.close()
-            if r.status == 200:
-                return True
-            if r.status == 410 and "FILE_CANCELLED" in r_txt:
-                file_cancel_ev.set()
-                return False
-            if r.status in (403, 410):
-                cancel_ev.set()
-                return False
-        except Exception:
-            if cancel_ev.is_set() or file_cancel_ev.is_set() or attempt == 4:
-                raise
-            time.sleep(0.5)
-    raise OSError(f"Could not finish saving {filename} (HTTP {r.status})")
+        from pathlib import Path
+        lib = "justdrop.dll" if platform.system() == "Windows" else "libjustdrop.so"
+        engine = ctypes.CDLL(str(Path(__file__).resolve().with_name(lib)))
+        engine.jd_send.argtypes = [ctypes.c_char_p, callback]
+        engine.jd_send.restype = ctypes.c_int
+        manifest = json.dumps(dict(host=target_ip, port=target_port, device=DEVICE_NAME, files=files)).encode()
+        code = engine.jd_send(manifest, notify)
+        message = {1: "Some files could not be sent", 2: f"Declined by {target_name}",
+                   3: "Transfer cancelled", 4: "Cannot read the selected files",
+                   5: "Check the device address and file selection", 6: "Approval timed out"}.get(code)
+    except Exception as exc:
+        code, message = 1, f"Transfer engine unavailable: {exc}"
+    done = states.count("Done")
+    if not code:
+        duration = max(.01, time.monotonic() - start[0])
+        speed = sum(counts) / duration / 1048576
+        message = f"Sent {done} of {len(files)} to {target_name} ({speed:.1f} MB/s)"
+        send_pc_notification("Just Drop it", message)
+    updates = {str(i): (1 if s == "Done" else 0,
+                        s if s in finished else "Declined" if code == 2 else "Failed")
+               for i, s in enumerate(states)}
+    ui_update_transfer(batch, message, 0 if code else 1, updates, state="cancelled" if code else "done")
+    if on_finish and code != 3:
+        on_finish(code == 0, message)
 
 
 def download_from_peer_thread(target_ip, target_port, remote_path, filename, total_size, dest_dir):
@@ -1515,7 +1162,7 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
             {"0": (1.0, "Done")},
             state="done",
         )
-        send_pc_notification("PC Drop — Download Complete", f"{safe_name} saved to {dest_dir}")
+        send_pc_notification("Just Drop it — Download Complete", f"{safe_name} saved to {dest_dir}")
     except Exception as e:
         try:
             if os.path.exists(dest_part):
@@ -1526,16 +1173,31 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
             ui_update_transfer(transfer_id, f"Download failed: {str(e)[:40]}", 0.0, {"0": (0.0, "Failed")}, state="cancelled")
 
 
-FALLBACK_PD_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs>
-  <rect width="192" height="192" rx="42" fill="#09090b"/>
-  <text x="96" y="126" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="94" font-weight="800" fill="url(#g)">Pd</text>
-</svg>"""
-
+FALLBACK_PD_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<defs>
+  <radialGradient id="night" cx=".24" cy="0" r="1.16"><stop stop-color="#264d79"/><stop offset=".6" stop-color="#101c43"/><stop offset="1" stop-color="#090f29"/></radialGradient>
+  <linearGradient id="mint" x1="0" y1="0" x2=".63" y2="1"><stop stop-color="#cefff2"/><stop offset=".37" stop-color="#4bffd3"/><stop offset="1" stop-color="#03cbe6"/></linearGradient>
+  <linearGradient id="tray" x1=".1" y1="0" x2=".89" y2=".55"><stop stop-color="#38ccff"/><stop offset=".5" stop-color="#3277ff"/><stop offset="1" stop-color="#7642ff"/></linearGradient>
+  <linearGradient id="edge" x1=".1" y1="0" x2=".94" y2="0"><stop stop-color="#b1fbff"/><stop offset="1" stop-color="#bd96ff"/></linearGradient>
+</defs>
+<rect width="256" height="256" rx="64" fill="url(#night)"/>
+<path d="M47 164L64 132Q68 125 75 125H181Q188 125 192 132L209 164V195H47Z" fill="#25318d"/>
+<path d="M45 167L64 131Q68 124 77 124H179Q189 124 193 133L211 167" fill="none" stroke="url(#tray)" stroke-width="9"/>
+<path d="M82 119V61Q82 43 101 43H138L174 79V119L128 161Z" fill="#031b43" opacity=".55" transform="translate(0 6)"/>
+<path d="M85 121V59C85 49 93 41 103 41H140L171 72V121L128 161Z" fill="url(#mint)"/>
+<path d="M140 41V62Q140 72 151 72H171V84L140 72Z" fill="#0ba3c0"/>
+<path d="M140 41V61Q140 72 151 72H171Z" fill="#ecfffc"/>
+<path d="M128 84V126M109 108L128 127L147 108" stroke="#0b264a" stroke-linecap="round" stroke-linejoin="round" stroke-width="12" fill="none"/>
+<path d="M55 90V108M68 69V96M189 89V107M201 101V113" fill="none" stroke="#6fffea" stroke-width="6" stroke-linecap="round"/>
+<path d="M42 167Q42 159 51 159H89Q95 159 100 167L104 175Q108 182 115 182H141Q148 182 152 175L156 167Q161 159 167 159H205Q214 159 214 167V191Q214 212 192 212H64Q42 212 42 191Z" fill="url(#tray)"/>
+<path d="M44 164Q46 160 53 160H88Q95 160 99 167L104 176Q108 183 116 183H140Q148 183 152 176L157 167Q161 160 168 160H204Q210 160 212 164" stroke="url(#edge)" stroke-width="3.5" fill="none"/>
+<circle cx="190" cy="184" r="6" fill="#ebffff"/>
+</svg>
+"""
 
 MANIFEST_JSON = """{
-  "name": "PC Drop — Local File Transfer",
-  "short_name": "PC Drop",
+  "name": "Just Drop it — Local File Transfer",
+  "short_name": "Just Drop it",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#09090b",
@@ -1561,7 +1223,7 @@ APP_HTML = r"""<!DOCTYPE html>
   <link rel="icon" type="image/png" href="/icon.png">
   <link rel="apple-touch-icon" href="/icon.png">
   <link rel="manifest" href="/manifest.json">
-  <title>PC Drop</title>
+  <title>Just Drop it</title>
   <style>
     :root {
       color-scheme: dark;
@@ -1903,8 +1565,8 @@ APP_HTML = r"""<!DOCTYPE html>
 
     <div class="header">
       <div class="brand-row">
-        <img class="brand-icon" src="/icon.png" alt="Pd">
-        <h1>PC Drop</h1>
+        <img class="brand-icon" src="/icon.png" alt="Just Drop it">
+        <h1>Just Drop it</h1>
       </div>
       <p>Send files or folders to PC, iPhone, iPad, or Android</p>
     </div>
@@ -2283,7 +1945,7 @@ APP_HTML = r"""<!DOCTYPE html>
 
       const a = document.createElement('a');
       a.href = `${prefix}/download_zip?offer_id=${encodeURIComponent(offer.offer_id)}`;
-      a.download = `PC_Drop_files.zip`;
+      a.download = `Just_Drop_it_files.zip`;
       a.style.display = 'none';
       document.body.appendChild(a);
       a.click();
@@ -2419,7 +2081,7 @@ APP_HTML = r"""<!DOCTYPE html>
         if (!bgAudio) { bgAudio = new Audio(bgAudioUrl); bgAudio.loop = true; bgAudio.volume = 0.05; }
         bgAudio.play().then(() => {
           if ('mediaSession' in navigator) {
-            navigator.mediaSession.metadata = new MediaMetadata({ title: 'Transferring files...', artist: 'PC Drop', album: 'Local Transfer' });
+            navigator.mediaSession.metadata = new MediaMetadata({ title: 'Transferring files...', artist: 'Just Drop it', album: 'Local Transfer' });
             navigator.mediaSession.playbackState = 'playing';
           }
         }).catch(() => {});
@@ -2445,7 +2107,7 @@ APP_HTML = r"""<!DOCTYPE html>
       } catch (e) {}
       if ('vibrate' in navigator) navigator.vibrate([200, 100, 200]);
       if ('Notification' in window && Notification.permission === 'granted') {
-        try { new Notification('PC Drop — Transfer Complete', { body: `Sent ${count} file${count !== 1 ? 's' : ''} to ${destLabel}.` }); } catch (e) {}
+        try { new Notification('Just Drop it — Transfer Complete', { body: `Sent ${count} file${count !== 1 ? 's' : ''} to ${destLabel}.` }); } catch (e) {}
       }
     }
 
@@ -3036,6 +2698,11 @@ class HighSpeedHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = sys.platform != "win32"
     request_queue_size = 64
 
+    def handle_error(self, request, client_address):
+        # A cancelled body closes its socket before the next HTTP request.
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            super().handle_error(request, client_address)
+
     def server_bind(self):
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
@@ -3119,7 +2786,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
         with offer["lock"]:
             wanted_files = [f for f in offer["files"] if f["status"] != "Cancelled" and not f["cancel_event"].is_set()]
 
-        zip_name = f"PC_Drop_{len(wanted_files)}_files.zip"
+        zip_name = f"Just_Drop_it_{len(wanted_files)}_files.zip"
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
@@ -3176,7 +2843,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             if offer["start_time"] is None:
                 offer["start_time"] = time.time()
 
-        zip_name = f"PC_Drop_{len(wanted_files)}_files.zip"
+        zip_name = f"Just_Drop_it_{len(wanted_files)}_files.zip"
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
@@ -3265,7 +2932,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     all_done,
                     state="done",
                 )
-                send_pc_notification("PC Drop — Sent to Phone", f"Sent {len(done_list)} file(s) to {offer['target_name']}")
+                send_pc_notification("Just Drop it — Sent to Phone", f"Sent {len(done_list)} file(s) to {offer['target_name']}")
 
     def _serve_file_with_range(self, file_path, push_offer=None, push_file=None):
         file_size = os.path.getsize(file_path)
@@ -3413,7 +3080,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                             state="done",
                         )
                         send_pc_notification(
-                            "PC Drop — Sent to Phone",
+                            "Just Drop it — Sent to Phone",
                             f"Sent {len(done_list)} file(s) to {push_offer['target_name']}",
                         )
                     else:
@@ -4060,7 +3727,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             size_mb = total_bytes / 1048576
             file_summary = tracked_files[0]["name"] if len(tracked_files) == 1 else f"{len(tracked_files)} files"
             send_pc_notification(
-                "PC Drop — Incoming Share Request",
+                "Just Drop it — Incoming Share Request",
                 f"{device_name} wants to send {file_summary} ({size_mb:.1f} MB)",
             )
 
@@ -4285,7 +3952,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     state="done",
                 )
                 send_pc_notification(
-                    "PC Drop — Transfer Complete",
+                    "Just Drop it — Transfer Complete",
                     f"Saved {done_count} file(s) ({format_size(tot_all)}) to {target_dir}",
                 )
             else:
@@ -4482,7 +4149,7 @@ def launch_gui():
     else:
         root = ctk.CTk(fg_color=ui.BG)
 
-    root.title("PC Drop")
+    root.title("Just Drop it")
     # Leave the title bar and transfer controls clear of the taskbar.
     scale = ctk.ScalingTracker.get_window_scaling(root)
     left = top = 0
@@ -4549,7 +4216,7 @@ def launch_gui():
         win = ui.dialog(root, "Help", 490, 406, apply_window_branding, modal=True)
         ui.label(win, "How to share files", 22, bold=True).pack(anchor="w", padx=22, pady=(18, 12))
         for icon, title, body in [
-            ("send", "Send to a nearby device", "Open PC Drop on both devices on the same Wi-Fi. Add files, choose Send and accept on the receiver."),
+            ("send", "Send to a nearby device", "Open Just Drop it on both devices on the same Wi-Fi. Add files, choose Send and accept on the receiver."),
             ("qr", "Connect through a browser", "Scan QR & link to send files to this PC. Use Send via QR to share the files you selected."),
             ("folder", "Receive and browse", "Keep this window open to accept transfers. Anyone on your network can browse the save folder. Use a trusted network."),
             ("link", "Device missing?", "Try Connect by IP with the address on the other screen. Check the firewall and guest Wi-Fi settings."),
@@ -4579,7 +4246,7 @@ def launch_gui():
     header = ui.frame(page)
     header.pack(fill="x", pady=(15, 14))
     ui.label(header, "", image=ui.image("logo", 38)).pack(side="left", padx=(0, 11))
-    ui.label(header, "PC Drop", 24, bold=True).pack(side="left")
+    ui.label(header, "Just Drop it", 24, bold=True).pack(side="left")
     ui.button(header, "", settings, "settings", "round", 40, 40).pack(side="right")
     ui.button(header, "", help_window, "help", "round", 40, 40).pack(side="right", padx=(0, 9))
     tk.Frame(header, bg=ui.BORDER, width=1, height=24).pack(side="right", padx=18)
@@ -4625,7 +4292,7 @@ def launch_gui():
 
     def send_via_qr():
         if not get_local_ip():
-            messagebox.showinfo("PC Drop", "Join Wi-Fi or a hotspot first.", parent=root)
+            messagebox.showinfo("Just Drop it", "Join Wi-Fi or a hotspot first.", parent=root)
             return
         if not selected:
             pick_files()
@@ -4644,7 +4311,7 @@ def launch_gui():
             modal = ui.qr_dialog(root, local_link() + "?push=" + offer, apply_window_branding, count)
             remove_files(list(selected))
         else:
-            messagebox.showinfo("PC Drop", "Choose a folder containing at least one file.", parent=root)
+            messagebox.showinfo("Just Drop it", "Choose a folder containing at least one file.", parent=root)
 
     file_head = ui.frame(body)
     file_head.grid(row=0, column=0, sticky="ew", padx=(0, 10), pady=(0, 10))
@@ -4719,14 +4386,14 @@ def launch_gui():
             if create_phone_push_offer(paths, target_client_id=device["id"], target_name=device["name"]):
                 remove_files(paths)
             else:
-                messagebox.showinfo("PC Drop", "Choose at least one available file.", parent=root)
+                messagebox.showinfo("Just Drop it", "Choose at least one available file.", parent=root)
             return
 
         def done(ok, message):
             if ok:
                 root.after(0, lambda: remove_files(paths))
             else:
-                root.after(0, lambda: messagebox.showwarning("PC Drop", message, parent=root))
+                root.after(0, lambda: messagebox.showwarning("Just Drop it", message, parent=root))
 
         threading.Thread(target=send_files_to_peer_thread, daemon=True,
                          args=(device["ip"], device["port"], device["name"], paths, done)).start()
@@ -4812,7 +4479,7 @@ def launch_gui():
             waiting.pack(fill="both", expand=True, padx=12, pady=(10, 0))
             no_devices.configure(text="Looking for devices" if online and available else "Discovery paused")
             hint.configure(text=("Join Wi-Fi or start a hotspot." if not online else
-                "Open PC Drop on another phone or computer on the same Wi-Fi." if available else
+                "Open Just Drop it on another phone or computer on the same Wi-Fi." if available else
                 "Use QR & link or connect by IP."))
             return
         waiting.pack_forget()
@@ -4880,7 +4547,7 @@ def launch_gui():
                 with sessions_guard:
                     if session_id in transfer_sessions:
                         transfer_sessions[session_id]["dest_dir"] = chosen_dir[0]
-                        transfer_sessions[session_id]["cancelled_files"] = set(skipped_names)
+                        transfer_sessions[session_id].setdefault("cancelled_files", set()).update(skipped_names)
                         for f in transfer_sessions[session_id]["files"]:
                             if f["name"] in skipped_names:
                                 f["status"] = "Cancelled"
@@ -5037,4 +4704,4 @@ if __name__ == "__main__":
     except Exception:
         err_root = tk.Tk()
         err_root.withdraw()
-        messagebox.showerror("PC Drop Startup Error", traceback.format_exc())
+        messagebox.showerror("Just Drop it Startup Error", traceback.format_exc())

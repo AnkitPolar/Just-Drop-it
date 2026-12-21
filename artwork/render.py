@@ -39,8 +39,20 @@ for name, path in extra.items():
            f'<path d="{path}" stroke="white" stroke-width="{weight}" stroke-linecap="round" '
            'stroke-linejoin="round" fill="none"/></svg>', 96)
 
-render("logo", f"""<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
-<defs><linearGradient id="a" x2="1" y2="1"><stop stop-color="#85c9ff"/><stop offset="1" stop-color="#6455ee"/></linearGradient></defs>
-<rect width="40" height="40" rx="13" fill="url(#a)"/>
-<path d="{extra['swap']}" transform="translate(8 8)" stroke="white" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-</svg>""", 160)
+# Compile original vector assets into the platform launcher formats.
+from PIL import Image
+brand = (HERE / "brand.svg").read_text("utf8")
+render("logo", brand, 512)
+image = Image.open(ASSETS / "logo.png")
+image.save(HERE.parent / "icon.ico", sizes=[(n,n) for n in (16,24,32,48,64,128,256)])
+def android_icon(path, size, svg=brand):
+    path.write_bytes(resvg_py.svg_to_bytes(svg_string=svg, width=size, skip_system_fonts=True))
+android_icon(ANDROID / "brand.png", 192)
+web = ANDROID.parents[1] / "assets"
+web.mkdir(exist_ok=True)
+android_icon(web / "brand.png", 128)
+android_icon(ANDROID / "splash_icon.png", 256, brand.replace('0 0 256 256', '-88 -88 432 432'))
+for density, n in zip(("mdpi","hdpi","xhdpi","xxhdpi","xxxhdpi"),(48,72,96,144,192)):
+    folder=ANDROID.parent / f"mipmap-{density}"
+    android_icon(folder / "ic_launcher.png", n)
+    android_icon(folder / "ic_launcher_round.png", n, brand.replace('rx="64"', 'rx="128"'))

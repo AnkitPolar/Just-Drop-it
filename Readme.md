@@ -1,7 +1,11 @@
 <div align="center">
-  <img src="desktop_assets/logo.png" width="76" alt="">
-  <h1>Just Drop it</h1>
-  <p>Send files between phones and computers over Wi-Fi or a hotspot.</p>
+  <img src="docs/banner.svg" width="100%" alt="Just Drop it — Share files over Wi-Fi or a hotspot.">
+  <p>
+    <a href="https://github.com/AnkitPolar/Just-Drop-it/releases/latest"><img src="https://img.shields.io/github/v/release/AnkitPolar/Just-Drop-it?label=Latest%20release&amp;color=635BEB&amp;style=flat-square&amp;labelColor=202744" alt="Latest release"></a>
+    <a href="https://github.com/AnkitPolar/Just-Drop-it/releases"><img src="https://img.shields.io/github/downloads/AnkitPolar/Just-Drop-it/total?label=Total%20downloads&amp;color=087F72&amp;style=flat-square&amp;labelColor=202744" alt="Total downloads across all releases"></a>
+    <a href="#downloads"><img src="https://img.shields.io/badge/Platforms-Android%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Web-2663AE?style=flat-square&amp;labelColor=202744" alt="Android, Windows, Linux and Web"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-834DC4?style=flat-square&amp;labelColor=202744" alt="MIT license"></a>
+  </p>
   <p><a href="#downloads"><strong>Downloads</strong></a> &nbsp; · &nbsp; <a href="#quick-start">Quick start</a> &nbsp; · &nbsp; <a href="#visual-guides">Visual guides</a> &nbsp; · &nbsp; <a href="#support">Support</a></p>
 </div>
 

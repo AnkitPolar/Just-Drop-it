@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="222" viewBox="0 0 1000 222">
+<defs>
+<linearGradient id="field" x2="1" y2=".25"><stop stop-color="#0a1732"/><stop offset=".45" stop-color="#161e47"/><stop offset="1" stop-color="#373180"/></linearGradient>
+<radialGradient id="glow"><stop stop-color="#24d2e8" stop-opacity=".2"/><stop offset="1" stop-color="#24d2e8" stop-opacity="0"/></radialGradient>
+<clipPath id="round"><rect width="1000" height="222" rx="24"/></clipPath>
+</defs>
+<g clip-path="url(#round)">
+<rect width="1000" height="222" fill="url(#field)"/>
+<ellipse cx="65" cy="56" rx="260" ry="216" fill="url(#glow)"/>
+<g transform="translate(355 0) scale(1.1)">
+  <defs>
+    <linearGradient id="sky"><stop stop-color="#1d2341"/><stop offset=".17" stop-color="#22284f"/><stop offset=".65" stop-color="#37357d"/><stop offset="1" stop-color="#302e70"/></linearGradient>
+    <radialGradient id="light"><stop stop-color="#7878ff" stop-opacity=".64"/><stop offset="1" stop-color="#7878ff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="chrome" x2=".75" y2="1"><stop stop-color="#ffffff"/><stop offset=".4" stop-color="#c3d9ff"/><stop offset="1" stop-color="#8392fc"/></linearGradient>
+    <linearGradient id="screen" x1=".1" x2=".9" y2="1"><stop stop-color="#a6d3ff"/><stop offset=".45" stop-color="#767fff"/><stop offset="1" stop-color="#4835c9"/></linearGradient>
+    <linearGradient id="base" x1="0" y1="0" x2=".04" y2="1"><stop stop-color="#8293f9"/><stop offset="1" stop-color="#dce9ff"/></linearGradient>
+    <linearGradient id="back"><stop stop-color="#e0edff"/><stop offset="1" stop-color="#6f77d8"/></linearGradient>
+    <linearGradient id="pic" x2="1" y2="1"><stop stop-color="#64dfff"/><stop offset="1" stop-color="#6675ff"/></linearGradient>
+    <linearGradient id="paper" x1=".1" x2=".6" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#c0d5ff"/></linearGradient>
+    <radialGradient id="shadow"><stop stop-color="#151049" stop-opacity=".78"/><stop offset="1" stop-color="#171158" stop-opacity="0"/></radialGradient>
+    <path id="shine" fill="#d8eaff" d="M0-6Q.8-.8 6 0Q.8.8 0 6Q-.8.8-6 0Q-.8-.8 0-6Z"/>
+    <path id="swap" d="M-28-10H25L11-24M28 11H-25L-11 25" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="8"/>
+  </defs>
+
+  <ellipse fill="url(#light)" cx="380" cy="101" rx="245" ry="150"/>
+  <g fill="none" stroke="#a5baff" stroke-width="1" transform="rotate(-12 374 107)">
+    <ellipse cx="378" cy="110" rx="273" ry="72" opacity=".14"/>
+    <ellipse cx="378" cy="110" rx="238" ry="58" opacity=".29"/>
+    <ellipse cx="378" cy="110" rx="216" ry="94" opacity=".14" stroke-dasharray="4 6"/>
+    <circle cx="148" cy="125" r="3" fill="#aebdff"/><circle cx="575" cy="77" r="2" fill="#cadfff"/>
+  </g>
+  <path d="M40 184Q166 172 250 117T540 22" stroke="#8f9eff" stroke-dasharray="3 6" stroke-opacity=".22" fill="none"/>
+  <ellipse fill="url(#shadow)" cx="364" cy="172" rx="174" ry="19"/>
+  <!-- Laptop -->
+  <g transform="translate(337 94) rotate(-4)">
+    <g transform="skewX(-6)">
+      <rect x="-95" y="-61" width="192" height="118" rx="10" fill="#7074d0"/>
+      <rect x="-96" y="-63" width="191" height="116" rx="10" fill="url(#chrome)" stroke="#def0ff"/>
+      <rect x="-92" y="-59" width="183" height="110" rx="7.5" fill="#27255a"/>
+      <rect x="-89" y="-56" width="177" height="104" rx="5" fill="url(#screen)"/>
+      <path d="M-89 18V-51Q-89-56-83-56H41Q-51-33-89 18Z" fill="#ceefff" opacity=".25"/>
+      <path d="M-89 38C-3 37 20-42 88-33V48H-89Z" fill="#ccbaff" opacity=".14"/>
+      <path d="M-56 48Q40 42 88-12V48Z" fill="#3729cf" opacity=".22"/>
+      <path d="M-11-57H11V-54Q11-52 8-52H-8Q-11-52-11-54Z" fill="#27255a"/>
+      <use xlink:href="#swap" stroke="#372eae" opacity=".35" transform="translate(0 -1)"/>
+      <use xlink:href="#swap" stroke="#f8fcff" transform="translate(0 -4)"/>
+    </g>
+    <path d="M-99 52L89 52L119 67V70Q118 76 108 76H-101Q-110 76-111 70V67Z" fill="#7783e0"/>
+    <path d="M-99 52L89 52L119 67Q119 69 109 69H-104Q-112 69-111 67Z" fill="url(#base)" stroke="#c8dcff" stroke-linejoin="round"/>
+    <path d="M-83 54H77L91 61H-89Z" fill="#5961c0"/>
+    <path d="M-89 57H86M-69 54L-72 61M-52 54L-54 61M-35 54L-36 61M-18 54V61M0 54L2 61M18 54L22 61M37 54L42 61M56 54L62 61M72 54L80 61" stroke="#9aa8f6" stroke-width="1.5"/>
+    <path d="M-21 63H21L25 67H-25Z" fill="#9caaf4"/>
+    <path d="M-18 69H20L17 72H-15Z" fill="#4b57a7"/>
+  </g>
+  <!-- Floating phone -->
+  <g transform="translate(458 112) rotate(12)">
+    <rect x="-33" y="-54" rx="13" width="63" height="115" fill="#2a2271" opacity=".42"/>
+    <rect x="-33" y="-58" rx="13" width="63" height="115" fill="url(#back)" stroke="#777ff2"/>
+    <rect x="-30" y="-59" rx="13" width="62" height="115" fill="url(#chrome)" stroke="#dfedff"/>
+    <rect x="-27" y="-56" rx="10" width="56" height="109" fill="url(#screen)" stroke="#3d388e" stroke-width="1.8"/>
+    <path d="M-26-10V-45Q-26-55-17-55H17Q27-55 28-43Q-5-37-26-10Z" fill="#effaff" opacity=".23"/>
+    <path d="M-26 41Q12 35 28 3V42Q28 52 17 52H-17Q-26 52-26 41Z" fill="#899fff" opacity=".31"/>
+    <rect x="-8" y="-52" width="18" height="4" rx="2" fill="#312965"/>
+    <rect x="-10" y="46" width="21" height="2" rx="1" fill="#e5ecff"/>
+    <path d="M-32-29V-17M-32-13V-6" stroke="#f3ffff" stroke-width="1.4" stroke-linecap="round"/>
+    <use xlink:href="#swap" transform="translate(0 0) scale(.57)" stroke="white"/>
+  </g>
+  <g transform="translate(215 75) rotate(-13)">
+    <rect x="-27" y="-17" width="54" height="44" rx="9" fill="#241863" opacity=".26"/>
+    <rect x="-27" y="-22" width="54" height="44" rx="9" fill="url(#paper)" stroke="#eef6ff"/>
+    <rect x="-22" y="-17" width="44" height="34" rx="5" fill="url(#pic)"/>
+    <circle cx="-11" cy="-7" r="4.5" fill="#fff9cd"/>
+    <path d="M-22 8L-12-1L5 17H-17Q-22 17-22 12Z" fill="#a5ecff"/>
+    <path d="M-12 17L6-6L22 9V12Q22 17 17 17Z" fill="#eefaff"/>
+  </g>
+  <g transform="translate(516 57) rotate(15)">
+    <path d="M-13-21H5L17-9V15Q17 21 11 21H-11Q-17 21-17 15V-15Q-17-21-13-21Z" fill="url(#paper)" stroke="#ecffff"/>
+    <path d="M5-21V-13Q5-9 9-9H17Z" fill="#98acff"/>
+    <path d="M-9-4H2M-9 3H9M-9 10H6" stroke="#727cf8" stroke-width="2.8" stroke-linecap="round"/>
+  </g>
+  <use xlink:href="#shine" transform="translate(172 103) scale(1.2)"/>
+  <use xlink:href="#shine" transform="translate(555 106)"/>
+  <use xlink:href="#shine" transform="translate(442 34) scale(.84)"/>
+  <use xlink:href="#shine" transform="translate(280 24) scale(.62)"/>
+  <use xlink:href="#shine" transform="translate(218 142) scale(.7)"/>
+  <use xlink:href="#shine" transform="translate(361 175) scale(.67)"/>
+  <g fill="#adccff"><circle cx="189" cy="44" r="2"/><circle cx="501" cy="110" r="2.5"/><circle cx="256" cy="176" r="1.6"/><circle cx="151" cy="88" r="1.7"/><circle cx="572" cy="83" r="1.8"/><circle cx="374" cy="23" r="1.8"/></g>
+</g>
+<g transform="translate(45 53) scale(.44)">
+<defs>
+  <radialGradient id="night" cx=".24" cy="0" r="1.16"><stop stop-color="#264d79"/><stop offset=".6" stop-color="#101c43"/><stop offset="1" stop-color="#090f29"/></radialGradient>
+  <linearGradient id="mint" x1="0" y1="0" x2=".63" y2="1"><stop stop-color="#cefff2"/><stop offset=".37" stop-color="#4bffd3"/><stop offset="1" stop-color="#03cbe6"/></linearGradient>
+  <linearGradient id="tray" x1=".1" y1="0" x2=".89" y2=".55"><stop stop-color="#38ccff"/><stop offset=".5" stop-color="#3277ff"/><stop offset="1" stop-color="#7642ff"/></linearGradient>
+  <linearGradient id="edge" x1=".1" y1="0" x2=".94" y2="0"><stop stop-color="#b1fbff"/><stop offset="1" stop-color="#bd96ff"/></linearGradient>
+</defs>
+<rect width="256" height="256" rx="64" fill="url(#night)"/>
+<path d="M47 164L64 132Q68 125 75 125H181Q188 125 192 132L209 164V195H47Z" fill="#25318d"/>
+<path d="M45 167L64 131Q68 124 77 124H179Q189 124 193 133L211 167" fill="none" stroke="url(#tray)" stroke-width="9"/>
+<path d="M82 119V61Q82 43 101 43H138L174 79V119L128 161Z" fill="#031b43" opacity=".55" transform="translate(0 6)"/>
+<path d="M85 121V59C85 49 93 41 103 41H140L171 72V121L128 161Z" fill="url(#mint)"/>
+<path d="M140 41V62Q140 72 151 72H171V84L140 72Z" fill="#0ba3c0"/>
+<path d="M140 41V61Q140 72 151 72H171Z" fill="#ecfffc"/>
+<path d="M128 84V126M109 108L128 127L147 108" stroke="#0b264a" stroke-linecap="round" stroke-linejoin="round" stroke-width="12" fill="none"/>
+<path d="M55 90V108M68 69V96M189 89V107M201 101V113" fill="none" stroke="#6fffea" stroke-width="6" stroke-linecap="round"/>
+<path d="M42 167Q42 159 51 159H89Q95 159 100 167L104 175Q108 182 115 182H141Q148 182 152 175L156 167Q161 159 167 159H205Q214 159 214 167V191Q214 212 192 212H64Q42 212 42 191Z" fill="url(#tray)"/>
+<path d="M44 164Q46 160 53 160H88Q95 160 99 167L104 176Q108 183 116 183H140Q148 183 152 176L157 167Q161 160 168 160H204Q210 160 212 164" stroke="url(#edge)" stroke-width="3.5" fill="none"/>
+<circle cx="190" cy="184" r="6" fill="#ebffff"/>
+</g>
+<g font-family="Segoe UI, Arial, sans-serif">
+<text x="181" y="105" font-size="60" font-weight="700" letter-spacing="-2" fill="white">Just Drop it</text>
+<text x="184" y="139" font-size="19" fill="#cddcff">Share files over Wi-Fi or a hotspot.</text>
+</g>
+</g>
+</svg>

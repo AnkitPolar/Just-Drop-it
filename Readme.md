@@ -6,11 +6,11 @@
 
 Send files directly between Android phones, Windows PCs and Linux computers on a shared local network. A browser can join by QR code or address, including on iPhone and iPad.
 
-[Download the latest release](https://github.com/AnkitPolar/Just-Drop-it/releases/latest) · [Transfer walkthrough](#transfer-files) · [Browser sharing](#browser-access-and-privacy) · [Troubleshooting](#device-missing) · [License](LICENSE)
+[Download the latest release](https://github.com/AnkitPolar/Just-Drop-it/releases/latest) · [Android walkthrough](#android-walkthrough) · [Transfer walkthrough](#transfer-files) · [Browser sharing](#browser-access-and-privacy) · [Troubleshooting](#device-missing) · [License](LICENSE)
 
 ![Just Drop it on Windows showing a nearby computer and phone and an incoming photo archive](docs/screenshots/nearby.png)
 
-*Desktop screenshots use example devices and addresses. Use the pairing code, IP address and QR code shown in your own app.*
+*Screenshots use example devices and addresses. Use the pairing code, IP address and QR code shown in your own app.*
 
 ## Choose a download
 
@@ -26,6 +26,30 @@ Send files directly between Android phones, Windows PCs and Linux computers on a
 The Linux builds use glibc 2.39 or newer. If FUSE is unavailable, run the AppImage with `--appimage-extract-and-run`. The native packages provide a launcher and the `just-drop-it` command.
 
 Just Drop it was previously called PC Drop. Android 1.3.0 users can install the update directly. Android 1.2.1 used a debug certificate, so back up needed files and uninstall that version first. The Android preview has a separate app ID.
+
+## Android walkthrough
+
+These screenshots show the Android interface rendered with sample devices and files.
+
+### Send directly to another phone or computer
+
+| Find a receiver | Track the transfer | Resume a file |
+| --- | --- | --- |
+| <img src="docs/screenshots/android-nearby.png" width="270" alt="Android discovery showing a laptop and a Pixel phone"> | <img src="docs/screenshots/android-sending.png" width="270" alt="Trip photos at 62 percent with Pause and Cancel controls"> | <img src="docs/screenshots/android-paused.png" width="270" alt="Paused photo archive with Resume and Cancel controls"> |
+
+1. Open Just Drop it on both devices. Tap **Send files** under the destination, then select files in the Android picker.
+2. Compare the sender’s prompt with **Pair** on the **receiving** device. Confirm only if all three groups match. On the receiver, uncheck unwanted files and tap **Accept**.
+3. In **Transfers**, tap **Pause** and **Resume** to control one outgoing file. **Cancel** stops that file. Tap **Downloads** to find files you received.
+
+### Share with someone using a browser
+
+| Open QR & link | Manage shared files |
+| --- | --- |
+| <img src="docs/screenshots/android-browser.png" width="300" alt="Android browser sharing panel with a sample QR code and Choose files button"> | <img src="docs/screenshots/android-sharing.png" width="300" alt="Itinerary.pdf shared with the Stop sharing button visible"> |
+
+Tap **QR & link** on your phone. The other device can scan your screen or open the address in a browser. Tap **Choose files** to make selected files available for download. Tap **Stop sharing** when finished.
+
+> Browser sharing is unencrypted. Anyone on the same network who can reach the link can download the files you share. Use **Send files** for encrypted transfers.
 
 ## Transfer files
 

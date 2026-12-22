@@ -6,7 +6,7 @@
 
 Send files directly between Android phones, Windows PCs and Linux computers on a shared local network. A browser can join by QR code or address, including on iPhone and iPad.
 
-[Download the latest release](https://github.com/AnkitPolar/Just-Drop-it/releases/latest) · [Android walkthrough](#android-walkthrough) · [Transfer walkthrough](#transfer-files) · [Browser sharing](#browser-access-and-privacy) · [Troubleshooting](#device-missing) · [License](LICENSE)
+[Download the latest release](https://github.com/AnkitPolar/Just-Drop-it/releases/latest) · [Android walkthrough](#android-walkthrough) · [Linux walkthrough](#linux-walkthrough) · [Transfer walkthrough](#transfer-files) · [Browser sharing](#browser-access-and-privacy) · [Troubleshooting](#device-missing) · [License](LICENSE)
 
 ![Just Drop it on Windows showing a nearby computer and phone and an incoming photo archive](docs/screenshots/nearby.png)
 
@@ -51,6 +51,27 @@ Tap **QR & link** on your phone. The other device can scan your screen or open t
 
 > Browser sharing is unencrypted. Anyone on the same network who can reach the link can download the files you share. Use **Send files** for encrypted transfers.
 
+## Linux walkthrough
+
+The AppImage, Debian and Arch packages use the same desktop interface. These screenshots show the app running on Ubuntu with sample devices and transfer progress.
+
+### Launch and send
+
+- **AppImage** — Make the downloaded file executable and run it using the [download instructions](#choose-a-download).
+- **Debian or Arch package** — After installation, open **Just Drop it** from the application menu or run `just-drop-it` in a terminal.
+
+Open the app on the receiver and connect both devices to the same Wi-Fi or hotspot. Drop files into **Send files**, or click **Add folder** to send a directory. Remove any unwanted items with **×** before choosing **Send** beside the destination.
+
+![Linux desktop with an itinerary and map selected and nearby devices available](docs/screenshots/linux-selection.png)
+
+### Check progress and find received files
+
+Compare the pairing code with the receiver and accept the transfer there. Open **Details** to check each file. **Pause** affects the batch. **Cancel** beside a file skips only that file.
+
+<img src="docs/screenshots/linux-details.png" width="520" alt="Linux transfer details showing a completed itinerary and a map still sending">
+
+When receiving files, use **Change** in the approval dialog to choose a destination for that transfer. **Open folder** opens the default save folder. Change the default in **Settings**.
+
 ## Transfer files
 
 ### 1. Pick files and a nearby device
@@ -92,6 +113,26 @@ Use **QR & link** to open a sharing page on another device. On desktop, **Send v
 <img src="docs/screenshots/qr.png" width="350" alt="Example browser sharing dialog with a QR code, local address and Copy link button">
 
 > **Scan the code on your device.** The example above does not connect to your app.
+
+### Send files from a browser
+
+Open the desktop app’s **QR & link** page on the other device. These screenshots show Chrome connected to an Ubuntu laptop. A page hosted by an Android phone has different controls.
+
+1. In **Send Files / Folder**, check the destination under **Send to device**. Select **Choose Files** or **Choose Folder**, or drop items onto the page.
+2. Review the queue. Use **×** to remove individual files, then click the send button showing the destination and file count.
+3. Accept the request on the receiving computer. Keep the page open until each file shows **Done**. Choose **Select More Files** to send another batch.
+
+| Review the queue | Confirm completion |
+| --- | --- |
+| <img src="docs/screenshots/web-send.png" width="430" alt="Chrome with two text files queued for Ubuntu Laptop"> | <img src="docs/screenshots/web-done.png" width="430" alt="Both files marked Done and the transfer at 100 percent"> |
+
+### Download files from a computer
+
+On the computer, turn on **Settings → Share save folder**. In the browser, select **Browse PC**, open a folder or filter the list by name, then click **Download** next to a file. **Up** returns to the parent folder. Turn sharing off on the computer when you finish.
+
+<img src="docs/screenshots/web-browse.png" width="500" alt="Browse PC showing the save folder, a filter field and individual Download links">
+
+### Privacy settings
 
 Direct sends use TLS with a receiver certificate verified by the pairing code. A fresh code is generated when the receiver starts. Discovery, QR links, browser uploads, **Browse** and browser downloads use the local network without encryption. Use them only on trusted networks.
 
